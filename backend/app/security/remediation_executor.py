@@ -1,23 +1,27 @@
 """Isolated, least-privilege remediation execution component.
 
 This module is the ONLY component allowed to call `patch_deployment`.
-Before touching the cluster it re-checks ALL four gates server-side:
+Before touching the cluster it re-checks ALL safety gates server-side:
   1. Explicit human approval exists in the database for the recommendation.
   2. Namespace & resource kind pass RBACGuard (e.g., `dev-team` allowed, `test-team` denied).
-  3. Full proposed manifest passes PolicyEngine security checks.
-  4. Only structured JSON patches on `Deployment` are permitted (never shell commands).
+  3. `patch_json` is non-empty and the live Deployment has NOT changed since diagnosis.
+  4. Applying `patch_json` onto the live Deployment in memory passes PolicyEngine
+     (preventing any mismatch or tampering between `proposed_yaml` and `patch_json`).
+  5. Only structured JSON patches on `Deployment` are permitted (never shell commands).
 """
 
 import logging
 from typing import Any, Dict
 
+import yaml
 from sqlalchemy.orm import Session
 
 from app.database.models import ApprovalRecord, Recommendation, RemediationRecord
-from app.kubernetes.cluster_client import KubernetesClusterClient
+from app.kubernetes.cluster_client import KubernetesClusterClient, apply_strategic_patch
 from app.security.policy_engine import PolicyEngine
 from app.security.rbac import RBACGuard
 from app.services.audit_service import record_audit_event
+from app.services.yaml_utils import clean_k8s_manifest
 
 logger = logging.getLogger(__name__)
 
@@ -68,9 +72,15 @@ class RemediationExecutor:
             )
             return self._record_result(db, recommendation, "denied", "", rbac_decision.reason, actor)
 
-        # Gate 3: Re-validate proposed YAML against PolicyEngine immediately before apply
-        policy_result = self.policy.validate_manifest_yaml(recommendation.proposed_yaml, target_namespace=ns)
-        if not policy_result.passed:
+        # Gate 3: Refuse empty patch_json or invalid proposed_yaml
+        patch_json = recommendation.patch_json or {}
+        if not isinstance(patch_json, dict) or not patch_json:
+            msg = "Remediation refused: patch_json is empty; nothing to apply."
+            record_audit_event(db, actor, "remediation_empty_patch", kind, name, ns, "denied", {"reason": msg})
+            return self._record_result(db, recommendation, "denied", "", msg, actor)
+
+        proposed_result = self.policy.validate_manifest_yaml(recommendation.proposed_yaml, target_namespace=ns)
+        if not proposed_result.passed:
             msg = "Remediation refused: proposed manifest failed server-side policy re-validation."
             record_audit_event(
                 db,
@@ -80,14 +90,58 @@ class RemediationExecutor:
                 name,
                 ns,
                 "denied",
-                {"violations": [v.to_dict() for v in policy_result.violations]},
+                {"violations": [v.to_dict() for v in proposed_result.violations]},
             )
             return self._record_result(db, recommendation, "denied", "", msg, actor)
 
-        # Gate 4: Apply strictly scoped patch through Kubernetes client (never shell)
+        # Gate 4: Re-read live Deployment, detect drift since diagnosis, merge patch_json
+        # in memory, and validate the EXACT resulting manifest before patching.
+        try:
+            live_raw = self.client.get_deployment_manifest(ns, name)
+        except Exception as exc:
+            err = f"Remediation failed: unable to re-read live Deployment '{ns}/{name}': {exc}"
+            record_audit_event(db, actor, "remediation_read_failed", kind, name, ns, "error", {"error": str(exc)})
+            return self._record_result(db, recommendation, "failed", "", err, actor)
+
+        live_clean = clean_k8s_manifest(live_raw)
+        try:
+            diagnosed_old = yaml.safe_load(recommendation.old_yaml)
+        except yaml.YAMLError:
+            diagnosed_old = None
+
+        if isinstance(diagnosed_old, dict):
+            old_clean = clean_k8s_manifest(diagnosed_old)
+            if live_clean != old_clean:
+                msg = (
+                    f"Remediation refused: Deployment '{ns}/{name}' changed since diagnosis. "
+                    f"Re-run diagnosis to generate a fresh proposal before applying."
+                )
+                record_audit_event(db, actor, "remediation_drift_detected", kind, name, ns, "denied", {"reason": msg})
+                return self._record_result(db, recommendation, "denied", "", msg, actor)
+
+        merged_manifest = apply_strategic_patch(live_clean, patch_json)
+        merged_policy = self.policy.validate_manifest_dict(merged_manifest, target_namespace=ns)
+        if not merged_policy.passed:
+            msg = (
+                "Remediation refused: applying patch_json to the live Deployment failed "
+                "server-side policy validation."
+            )
+            record_audit_event(
+                db,
+                actor,
+                "remediation_patch_policy_denied",
+                kind,
+                name,
+                ns,
+                "denied",
+                {"violations": [v.to_dict() for v in merged_policy.violations]},
+            )
+            return self._record_result(db, recommendation, "denied", "", msg, actor)
+
+        # Gate 5: Apply strictly scoped patch through Kubernetes client (never shell)
         try:
             logger.info("Applying approved patch to %s/%s (%s) approved by %s", ns, name, kind, approval.operator_name)
-            result = self.client.patch_deployment(namespace=ns, name=name, patch_body=recommendation.patch_json)
+            result = self.client.patch_deployment(namespace=ns, name=name, patch_body=patch_json)
             summary = (
                 f"Applied approved patch to {kind} '{ns}/{name}' "
                 f"(approved by '{approval.operator_name}', source={result.get('data_source')})."
@@ -129,7 +183,7 @@ class RemediationExecutor:
             applied_patch=recommendation.patch_json if status == "succeeded" else {},
             response_summary=summary,
             error_message=error,
-            executed_by=actor,
+            executed_by=str(actor)[:255],
         )
         db.add(rec)
         db.commit()

@@ -26,33 +26,46 @@ def _utc_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _deep_merge(base: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
-    """Simple strategic-style merge helper for simulated Deployment patches."""
+def apply_strategic_patch(base: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
+    """Strategic-style merge helper shared by mock patching and pre-apply validation.
+
+    Setting a dict field to `None` deletes that key (matching Kubernetes merge patch
+    semantics, e.g. removing `nodeSelector`).
+    """
     result = deepcopy(base)
     for key, value in patch.items():
-        if key == "containers" and isinstance(value, list) and isinstance(result.get(key), list):
+        if value is None:
+            result.pop(key, None)
+        elif key == "containers" and isinstance(value, list) and isinstance(result.get(key), list):
             existing_by_name = {c.get("name"): c for c in result[key]}
-            merged_list = []
+            merged_by_name = {c.get("name"): deepcopy(c) for c in result[key]}
+            order = [c.get("name") for c in result[key]]
             for p_item in value:
                 name = p_item.get("name")
                 if name in existing_by_name:
-                    merged_list.append(_deep_merge(existing_by_name[name], p_item))
+                    merged_by_name[name] = apply_strategic_patch(existing_by_name[name], p_item)
                 else:
-                    merged_list.append(deepcopy(p_item))
-            for c in result[key]:
-                if c.get("name") not in {p.get("name") for p in value}:
-                    merged_list.append(deepcopy(c))
-            result[key] = merged_list
+                    merged_by_name[name] = deepcopy(p_item)
+                    order.append(name)
+            result[key] = [merged_by_name[n] for n in order]
         elif key == "env" and isinstance(value, list) and isinstance(result.get(key), list):
-            existing_by_name = {e.get("name"): e for e in result[key]}
+            existing_by_name = {e.get("name"): deepcopy(e) for e in result[key]}
+            order = [e.get("name") for e in result[key]]
             for e in value:
-                existing_by_name[e.get("name")] = deepcopy(e)
-            result[key] = list(existing_by_name.values())
+                ename = e.get("name")
+                if ename not in existing_by_name:
+                    order.append(ename)
+                existing_by_name[ename] = deepcopy(e)
+            result[key] = [existing_by_name[n] for n in order]
         elif isinstance(value, dict) and isinstance(result.get(key), dict):
-            result[key] = _deep_merge(result[key], value)
+            result[key] = apply_strategic_patch(result[key], value)
         else:
             result[key] = deepcopy(value)
     return result
+
+
+def _deep_merge(base: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
+    return apply_strategic_patch(base, patch)
 
 
 class _MockClusterState:
@@ -120,7 +133,7 @@ class _MockClusterState:
                                     "name": "web",
                                     "image": "nginx:this-tag-does-not-exist-999",
                                     "imagePullPolicy": "IfNotPresent",
-                                    "ports": [{"containerPort": 80}],
+                                    "ports": [{"containerPort": 8080}],
                                     "resources": {
                                         "requests": {"cpu": "50m", "memory": "64Mi"},
                                         "limits": {"cpu": "200m", "memory": "128Mi"},
@@ -582,6 +595,18 @@ class KubernetesClusterClient:
         if self.settings.remediation_kubeconfig_path:
             rem_client = _load(self.settings.remediation_kubeconfig_path)
             self._remediation_apps_api = client.AppsV1Api(rem_client)
+        elif self.settings.remediation_token_path:
+            # Load a separate in-cluster ServiceAccount token (e.g. k8s-ops-remediator)
+            # so discovery stays strictly read-only under k8s-ops-discovery.
+            from pathlib import Path
+
+            rem_token = Path(self.settings.remediation_token_path).read_text(encoding="utf-8").strip()
+            rem_cfg = client.Configuration()
+            rem_cfg.host = discovery_client.configuration.host
+            rem_cfg.ssl_ca_cert = discovery_client.configuration.ssl_ca_cert
+            rem_cfg.verify_ssl = discovery_client.configuration.verify_ssl
+            rem_cfg.api_key = {"authorization": f"Bearer {rem_token}"}
+            self._remediation_apps_api = client.AppsV1Api(client.ApiClient(rem_cfg))
         else:
             self._remediation_apps_api = self._apps_api
 
@@ -647,6 +672,8 @@ class KubernetesClusterClient:
                     "replicas": item.spec.replicas or 0,
                     "ready_replicas": item.status.ready_replicas or 0,
                     "available_replicas": item.status.available_replicas or 0,
+                    "generation": item.metadata.generation,
+                    "observed_generation": item.status.observed_generation,
                     "image": primary.image if primary else "",
                     "resources": resources,
                     "labels": dict(item.metadata.labels or {}),
@@ -679,19 +706,39 @@ class KubernetesClusterClient:
         if self.is_mock:
             return deepcopy(_MOCK_STATE.pods.get(namespace, []))
 
+        # Build ReplicaSet -> Deployment map from ownerReferences (never trust `app` labels first)
+        rs_to_deployment: Dict[str, str] = {}
+        try:
+            rs_resp = self._apps_api.list_namespaced_replica_set(namespace=namespace)
+            for rs in rs_resp.items or []:
+                for owner in rs.metadata.owner_references or []:
+                    if owner.kind == "Deployment" and owner.name:
+                        rs_to_deployment[rs.metadata.name] = owner.name
+                        break
+        except Exception as exc:
+            logger.warning("Unable to list ReplicaSets in '%s' for ownerReference resolution: %s", namespace, exc)
+
         resp = self._core_api.list_namespaced_pod(namespace=namespace)
         pods: List[Dict[str, Any]] = []
         for pod in resp.items:
             owner_refs = pod.metadata.owner_references or []
-            deployment_guess = ""
+            deployment_name = ""
             labels = dict(pod.metadata.labels or {})
-            if "app" in labels:
-                deployment_guess = labels["app"]
-            elif "app.kubernetes.io/name" in labels:
-                deployment_guess = labels["app.kubernetes.io/name"]
-            elif owner_refs:
-                owner = owner_refs[0].name
-                deployment_guess = "-".join(owner.split("-")[:-1]) if "-" in owner else owner
+
+            for owner in owner_refs:
+                if owner.kind == "Deployment" and owner.name:
+                    deployment_name = owner.name
+                    break
+                if owner.kind == "ReplicaSet" and owner.name:
+                    deployment_name = rs_to_deployment.get(owner.name, "")
+                    if not deployment_name and "-" in owner.name:
+                        deployment_name = "-".join(owner.name.split("-")[:-1])
+                    break
+
+            if not deployment_name and not owner_refs:
+                deployment_name = labels.get("app") or labels.get("app.kubernetes.io/name") or ""
+
+            is_terminating = bool(getattr(pod.metadata, "deletion_timestamp", None))
 
             spec_resources = {}
             for c in pod.spec.containers or []:
@@ -764,10 +811,11 @@ class KubernetesClusterClient:
                 {
                     "name": pod.metadata.name,
                     "namespace": pod.metadata.namespace,
-                    "deployment": deployment_guess,
+                    "deployment": deployment_name,
                     "phase": pod.status.phase or "Unknown",
                     "node": pod.spec.node_name or "",
                     "ready": all_ready and (pod.status.phase == "Running"),
+                    "terminating": is_terminating,
                     "restarts": total_restarts,
                     "containers": containers,
                     "created_at": pod.metadata.creation_timestamp.isoformat() if pod.metadata.creation_timestamp else "",

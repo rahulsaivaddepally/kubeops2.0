@@ -122,7 +122,20 @@ class PolicyEngine:
 
         kind = str(manifest.get("kind", "")).strip()
         metadata = manifest.get("metadata") or {}
-        namespace = str(target_namespace or metadata.get("namespace") or "").strip()
+        manifest_ns = str(metadata.get("namespace") or "").strip()
+        namespace = str(target_namespace or manifest_ns).strip()
+
+        if target_namespace and manifest_ns and manifest_ns != str(target_namespace).strip():
+            violations.append(
+                PolicyViolation(
+                    "NAMESPACE_MISMATCH",
+                    "critical",
+                    (
+                        f"Manifest metadata.namespace ('{manifest_ns}') does not match "
+                        f"target namespace ('{target_namespace}')."
+                    ),
+                )
+            )
 
         if not namespace:
             violations.append(
@@ -170,14 +183,23 @@ class PolicyEngine:
                 )
 
         containers = pod_spec.get("containers") or []
+        init_containers = pod_spec.get("initContainers") or []
         if not containers:
             violations.append(
                 PolicyViolation("NO_CONTAINERS", "critical", "Deployment must define at least one container.")
             )
 
         pod_sec = pod_spec.get("securityContext") or {}
-        for container in containers:
+        all_containers = [
+            (c, "container") for c in containers
+        ] + [
+            (c, "initContainer") for c in init_containers
+        ] + [
+            (c, "ephemeralContainer") for c in (pod_spec.get("ephemeralContainers") or [])
+        ]
+        for container, c_kind in all_containers:
             name = container.get("name", "unnamed")
+            label = f"{c_kind} '{name}'"
             sec = container.get("securityContext") or {}
 
             if sec.get("privileged") is True:
@@ -185,7 +207,7 @@ class PolicyEngine:
                     PolicyViolation(
                         "PRIVILEGED_CONTAINER",
                         "critical",
-                        f"Container '{name}' must not run with privileged: true.",
+                        f"{label} must not run with privileged: true.",
                     )
                 )
 
@@ -194,7 +216,7 @@ class PolicyEngine:
                     PolicyViolation(
                         "PRIVILEGE_ESCALATION",
                         "high",
-                        f"Container '{name}' must not enable allowPrivilegeEscalation: true.",
+                        f"{label} must not enable allowPrivilegeEscalation: true.",
                     )
                 )
 
@@ -204,7 +226,7 @@ class PolicyEngine:
                     PolicyViolation(
                         "RUN_AS_ROOT",
                         "high",
-                        f"Container '{name}' must not explicitly run as UID 0 (root).",
+                        f"{label} must not explicitly run as UID 0 (root).",
                     )
                 )
 
@@ -215,7 +237,7 @@ class PolicyEngine:
                     PolicyViolation(
                         "DANGEROUS_CAPABILITIES",
                         "critical",
-                        f"Container '{name}' requests forbidden Linux capabilities: {', '.join(bad_caps)}.",
+                        f"{label} requests forbidden Linux capabilities: {', '.join(bad_caps)}.",
                     )
                 )
 
@@ -223,11 +245,11 @@ class PolicyEngine:
             image = str(container.get("image", ""))
             if not image:
                 violations.append(
-                    PolicyViolation("MISSING_IMAGE", "high", f"Container '{name}' has no container image.")
+                    PolicyViolation("MISSING_IMAGE", "high", f"{label} has no container image.")
                 )
             elif image.endswith(":latest") or ":" not in image.split("/")[-1]:
                 warn_list.append(
-                    f"Container '{name}' image '{image}' uses ':latest' or no explicit tag. Prefer pinned version tags in production."
+                    f"{label} image '{image}' uses ':latest' or no explicit tag. Prefer pinned version tags in production."
                 )
 
             # Secret-looking plaintext env check
@@ -239,11 +261,14 @@ class PolicyEngine:
                         PolicyViolation(
                             "PLAINTEXT_SECRET_ENV",
                             "high",
-                            f"Container '{name}' defines sensitive env var '{env_name}' as plaintext. Use valueFrom/Secrets Manager.",
+                            f"{label} defines sensitive env var '{env_name}' as plaintext. Use valueFrom/Secrets Manager.",
                         )
                     )
 
-            # Resource requests & limits checks
+            # Resource requests & limits checks (required for regular & init containers)
+            if c_kind == "ephemeralContainer":
+                continue
+
             resources = container.get("resources") or {}
             requests = resources.get("requests") or {}
             limits = resources.get("limits") or {}
@@ -253,7 +278,7 @@ class PolicyEngine:
                     PolicyViolation(
                         "MISSING_RESOURCE_REQUESTS",
                         "high",
-                        f"Container '{name}' must specify both CPU and memory resource requests.",
+                        f"{label} must specify both CPU and memory resource requests.",
                     )
                 )
 
@@ -262,7 +287,7 @@ class PolicyEngine:
                     PolicyViolation(
                         "MISSING_RESOURCE_LIMITS",
                         "high",
-                        f"Container '{name}' must specify both CPU and memory resource limits.",
+                        f"{label} must specify both CPU and memory resource limits.",
                     )
                 )
 
@@ -273,7 +298,7 @@ class PolicyEngine:
                         "CPU_LIMIT_EXCEEDED",
                         "high",
                         (
-                            f"Container '{name}' CPU limit ({cpu_limit_m}m) exceeds policy maximum "
+                            f"{label} CPU limit ({cpu_limit_m}m) exceeds policy maximum "
                             f"({self.settings.max_cpu_limit_millicores}m)."
                         ),
                     )
@@ -286,7 +311,7 @@ class PolicyEngine:
                         "MEMORY_LIMIT_EXCEEDED",
                         "high",
                         (
-                            f"Container '{name}' memory limit ({mem_limit_mi}Mi) exceeds policy maximum "
+                            f"{label} memory limit ({mem_limit_mi}Mi) exceeds policy maximum "
                             f"({self.settings.max_memory_limit_mi}Mi)."
                         ),
                     )
@@ -298,7 +323,7 @@ class PolicyEngine:
                     PolicyViolation(
                         "CPU_REQUEST_GT_LIMIT",
                         "high",
-                        f"Container '{name}' CPU request ({cpu_req_m}m) cannot exceed limit ({cpu_limit_m}m).",
+                        f"{label} CPU request ({cpu_req_m}m) cannot exceed limit ({cpu_limit_m}m).",
                     )
                 )
 
@@ -308,7 +333,7 @@ class PolicyEngine:
                     PolicyViolation(
                         "MEMORY_REQUEST_GT_LIMIT",
                         "high",
-                        f"Container '{name}' memory request ({mem_req_mi}Mi) cannot exceed limit ({mem_limit_mi}Mi).",
+                        f"{label} memory request ({mem_req_mi}Mi) cannot exceed limit ({mem_limit_mi}Mi).",
                     )
                 )
 

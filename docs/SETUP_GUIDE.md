@@ -97,7 +97,7 @@ This guide walks you through running the platform on your own computer. **Every 
    Copy-Item .env.example .env
    docker compose up --build
    ```
-   - **What/Why:** Builds the backend, frontend, and sample-app Docker images and starts PostgreSQL 16 with `database/schema.sql` automatically applied.
+   - **What/Why:** Builds the backend, frontend, and sample-app Docker images and starts PostgreSQL 16. On startup, the backend automatically applies Alembic migrations (`alembic upgrade head`).
    - **Expected output:** Containers `k8sops-postgres`, `k8sops-backend`, `k8sops-frontend`, and `k8sops-sample-app` show healthy/started.
 3. Visit http://localhost:8080 for the dashboard and http://localhost:8000/docs for the API.
 4. Stop everything later with:
@@ -128,7 +128,7 @@ Edit `.env` (never commit `.env` to Git):
   ```env
   AI_PROVIDER=bedrock
   AWS_REGION=us-east-1
-  BEDROCK_MODEL_ID=anthropic.claude-3-5-sonnet-20240620-v1:0
+  BEDROCK_MODEL_ID=global.anthropic.claude-sonnet-4-6
   ```
   (On EKS, attach an IAM role via IRSA with `bedrock:InvokeModel` permission.)
 

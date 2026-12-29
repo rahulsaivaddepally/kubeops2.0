@@ -32,6 +32,8 @@ def run_diagnosis_workflow(
             target_deployment=payload.target_deployment,
             requested_by=payload.requested_by,
         )
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     except Exception as exc:

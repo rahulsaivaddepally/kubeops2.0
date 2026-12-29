@@ -58,7 +58,7 @@ uvicorn app.main:app --reload
 ├── sample-app/               # Configurable Python service for CrashLoopBackOff & OOMKilled demos
 ├── kubernetes/               # Namespaces, RBAC, Postgres, apps, ingress, monitoring, 4 failure scenarios
 ├── helm/application/         # Parameterized Helm chart for AWS EKS
-├── database/                 # PostgreSQL DDL (schema.sql) and Alembic migrations
+├── database/                 # Alembic migrations (single source of schema truth)
 ├── scripts/                  # build-and-push.sh, deploy.sh, verify.sh, cleanup.sh
 ├── tests/                    # Pytest suite (discovery, diagnostics, policy, RBAC, workflow)
 ├── .github/workflows/        # GitHub Actions CI & AWS ECR build using OIDC (no static keys)

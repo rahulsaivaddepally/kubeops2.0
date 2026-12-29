@@ -25,13 +25,21 @@ Automated proof also lives in `tests/test_rbac.py` and `tests/test_policy.py`.
 
 ---
 
-## 2. Four Server-Side Remediation Gates
+## 2. Five Server-Side Remediation Gates
 
 Before `backend/app/security/remediation_executor.py` patches any Deployment, it enforces:
-1. **Explicit Human Approval:** Queries `approval_records` in PostgreSQL and refuses if no `approved` decision exists.
+1. **Explicit Human Approval:** Queries `approval_records` in PostgreSQL and refuses if no `approved` decision exists (and atomic conditional `UPDATE` prevents double-execution).
 2. **RBAC Namespace & Kind Check:** Confirms target namespace is in `ALLOWED_NAMESPACES` (`dev-team`) and kind is `Deployment` with verb `patch`.
-3. **Policy Engine Re-validation:** Parses and re-validates the full proposed YAML immediately before patching.
-4. **Structured Patch Only:** Calls the Kubernetes Python client `patch_namespaced_deployment` — never shell commands (`kubectl` / `os.system` / `subprocess`).
+3. **Non-empty `patch_json` & Proposed YAML Check:** Refuses empty patches or manifests failing `PolicyEngine`.
+4. **Drift Check & Merged Patch Validation:** Re-reads the live Deployment, refuses if it changed since diagnosis, merges `patch_json` onto the live manifest in memory, and validates the *merged* result with `PolicyEngine` (including `initContainers`, `ephemeralContainers`, and `NAMESPACE_MISMATCH`).
+5. **Structured Patch Only:** Calls the Kubernetes Python client `patch_namespaced_deployment` via the separate `k8s-ops-remediator` token — never shell commands.
+
+## 2b. API Authentication & Network Exposure
+
+- All non-health endpoints (`/api/system/info`, `/api/cluster/*`, `/api/workflows/*`, `/api/approvals/*`, `/api/history/*`) require `X-API-Token` whenever `API_AUTH_TOKEN` is set (constant-time check via `secrets.compare_digest`).
+- In `APP_ENV=production`, the backend **refuses to start** without a non-empty `API_AUTH_TOKEN`.
+- The React dashboard stores the token strictly in memory / `sessionStorage` (never baked into the Vite build).
+- Kubernetes Ingress (`kubernetes/ingress/ingress.yaml` and `helm/application/values.yaml`) defaults to `internal` rather than `internet-facing`.
 
 ---
 

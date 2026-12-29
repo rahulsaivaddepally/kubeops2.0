@@ -71,20 +71,36 @@ jobs:
     # Only push images on main branch or manual trigger when AWS_ROLE_ARN secret is configured
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     steps:
+      - name: Check if AWS_GITHUB_OIDC_ROLE_ARN is configured
+        id: check-oidc
+        env:
+          ROLE_ARN: ${{ secrets.AWS_GITHUB_OIDC_ROLE_ARN }}
+        run: |
+          if [ -z "$ROLE_ARN" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping ECR build/push: AWS_GITHUB_OIDC_ROLE_ARN secret is not configured."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout repository
+        if: steps.check-oidc.outputs.configured == 'true'
         uses: actions/checkout@v4
 
       - name: Configure AWS credentials via OIDC (no static keys stored!)
+        if: steps.check-oidc.outputs.configured == 'true'
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_GITHUB_OIDC_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to Amazon ECR
+        if: steps.check-oidc.outputs.configured == 'true'
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
       - name: Build, tag, and push backend image
+        if: steps.check-oidc.outputs.configured == 'true'
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
           IMAGE_TAG: ${{ github.sha }}
@@ -94,6 +110,7 @@ jobs:
           docker push $ECR_REGISTRY/$ECR_BACKEND_REPO:latest
 
       - name: Build, tag, and push frontend image
+        if: steps.check-oidc.outputs.configured == 'true'
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
           IMAGE_TAG: ${{ github.sha }}
@@ -103,6 +120,7 @@ jobs:
           docker push $ECR_REGISTRY/$ECR_FRONTEND_REPO:latest
 
       - name: Build, tag, and push sample-app image
+        if: steps.check-oidc.outputs.configured == 'true'
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
           IMAGE_TAG: ${{ github.sha }}

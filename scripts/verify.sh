@@ -16,7 +16,15 @@ echo "=== Pods in test-team (READ-ONLY / protected) ==="
 kubectl -n test-team get pods -o wide
 
 echo ""
-echo "=== RBAC Verification: k8s-ops-remediator ==="
+echo "=== RBAC Verification: k8s-ops-discovery (read-only) ==="
+echo -n "Can GET pods in test-team? (expected: yes) -> "
+kubectl auth can-i get pods -n test-team --as=system:serviceaccount:k8s-ops:k8s-ops-discovery || true
+
+echo -n "Can PATCH deployments in dev-team? (expected: no) -> "
+kubectl auth can-i patch deployments -n dev-team --as=system:serviceaccount:k8s-ops:k8s-ops-discovery || true
+
+echo ""
+echo "=== RBAC Verification: k8s-ops-remediator (dev-team patch only) ==="
 echo -n "Can PATCH deployments in dev-team? (expected: yes) -> "
 kubectl auth can-i patch deployments -n dev-team --as=system:serviceaccount:k8s-ops:k8s-ops-remediator || true
 

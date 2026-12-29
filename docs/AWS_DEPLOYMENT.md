@@ -94,10 +94,10 @@ chmod +x scripts/*.sh
 ```
 - **Expected output:**
   - Pods in `k8s-ops`, `dev-team`, and `test-team` are `Running`.
-  - `Can PATCH deployments in dev-team?` → **`yes`**
-  - `Can PATCH deployments in test-team?` → **`no`**
-  - `Can DELETE deployments in dev-team?` → **`no`**
-  - `Can GET secrets in dev-team?` → **`no`**
+  - `k8s-ops-discovery`: `get pods` in `test-team` → **`yes`**, `patch deployments` in `dev-team` → **`no`**
+  - `k8s-ops-remediator`: `patch deployments` in `dev-team` → **`yes`**, `patch deployments` in `test-team` → **`no`**, `delete deployments` → **`no`**, `get secrets` → **`no`**
+
+*(Note: `scripts/deploy.sh` intentionally refuses to auto-apply placeholder secrets; create `k8s-ops-backend-secrets` with a strong `DATABASE_URL` and `API_AUTH_TOKEN` first. Also verify Bedrock model access for `global.anthropic.claude-sonnet-4-6` in your target AWS region if switching `AI_PROVIDER=bedrock`.)*
 
 ---
 
@@ -123,11 +123,13 @@ kubectl apply -f kubernetes/monitoring/grafana-dashboard-configmap.yaml
 
 ## Step 7: Deploy & Test the 4 Failure Scenarios in `dev-team`
 
+Use `scripts/deploy-scenarios.sh` so `YOUR_AWS_ACCOUNT_ID` placeholders in Scenarios 1 and 4 are replaced with your real ECR repository URL:
+
 ```bash
-kubectl apply -f kubernetes/failure-scenarios/scenario-1-crashloop.yaml
-kubectl apply -f kubernetes/failure-scenarios/scenario-2-imagepull.yaml
-kubectl apply -f kubernetes/failure-scenarios/scenario-3-pending.yaml
-kubectl apply -f kubernetes/failure-scenarios/scenario-4-oomkilled.yaml
+export AWS_ACCOUNT_ID=YOUR_12_DIGIT_ACCOUNT_ID
+export AWS_REGION=us-east-1      # or mx-central-1
+export IMAGE_TAG=latest
+./scripts/deploy-scenarios.sh all   # or: 1 | 2 | 3 | 4
 ```
 
 Wait ~30–60 seconds, then check:

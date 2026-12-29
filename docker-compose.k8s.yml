@@ -2,11 +2,22 @@
 # Docker Compose Override for Connecting to a REAL Kubernetes Cluster
 # (k3s, kind, minikube, or AWS EKS) via kubeconfig.
 #
+# IMPORTANT (AWS EKS):
+#   The backend Docker image intentionally does NOT include AWS CLI v2 (avoids
+#   image bloat and boto3 dependency conflicts). Therefore a kubeconfig created
+#   by `aws eks update-kubeconfig` (which relies on `exec: aws eks get-token`)
+#   will NOT work directly inside the backend container.
+#
+#   Recommended method: create a least-privilege Kubernetes ServiceAccount
+#   token Secret (`type: kubernetes.io/service-account-token`) and put its
+#   bearer token directly in `kubeconfig` (see docs/AWS_DEPLOYMENT.md). This
+#   also enforces real Kubernetes RBAC on EKS with no 15-minute token expiry.
+#
 # Usage on Ubuntu EC2:
-#   1. Make sure your kubeconfig is readable at ~/.kube/config
-#      (or set KUBECONFIG_HOST_PATH in .env).
+#   1. Make sure your bearer-token kubeconfig is readable at ~/.kube/config
+#      (or set KUBECONFIG_HOST_PATH in .env; `chmod 644` for container appuser).
 #   2. Set READONLY_NAMESPACES & ALLOWED_NAMESPACES in .env to match your
-#      real microservices namespaces.
+#      namespaces.
 #   3. Run:
 #      docker compose -f docker-compose.yml -f docker-compose.k8s.yml up -d --build
 #

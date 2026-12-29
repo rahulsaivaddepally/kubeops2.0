@@ -34,8 +34,13 @@ kubectl apply -f kubernetes/database/postgres.yaml
 echo "4/6 Applying backend & frontend ConfigMaps, Services, and Deployments..."
 kubectl apply -f kubernetes/backend/configmap.yaml
 if ! kubectl -n k8s-ops get secret k8s-ops-backend-secrets >/dev/null 2>&1; then
-  echo "NOTE: Creating placeholder secret from secret.example.yaml. Update it with real DB credentials!"
-  kubectl apply -f kubernetes/backend/secret.example.yaml
+  echo "ERROR: Secret 'k8s-ops-backend-secrets' does not exist in namespace 'k8s-ops'."
+  echo "Create it securely before deploying (do NOT apply placeholder secrets):"
+  echo "  kubectl -n k8s-ops create secret generic k8s-ops-backend-secrets \\"
+  echo "    --from-literal=DATABASE_URL='postgresql+psycopg://USER:PASS@postgres.k8s-ops.svc.cluster.local:5432/k8sops' \\"
+  echo "    --from-literal=API_AUTH_TOKEN=\"\$(openssl rand -hex 24)\""
+  echo "Or sync it from AWS Secrets Manager using External Secrets Operator."
+  exit 1
 fi
 
 sed "s|YOUR_AWS_ACCOUNT_ID.dkr.ecr.us-east-1.amazonaws.com/k8s-ops-backend:1.0.0|${ECR}/k8s-ops-backend:${IMAGE_TAG}|g" \

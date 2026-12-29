@@ -1,13 +1,8 @@
-"""Structured logging configuration with basic secret redaction."""
+"""Structured logging configuration sharing secret redaction with app.security.sanitizer."""
 
 import logging
-import re
 
-_REDACT_PATTERNS = [
-    (re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE), r"\1[REDACTED]"),
-    (re.compile(r"((?:password|secret|token|api[_-]?key)\s*[:=]\s*)['\"]?[^\s'\"]+['\"]?", re.IGNORECASE), r"\1[REDACTED]"),
-    (re.compile(r"AKIA[0-9A-Z]{16}"), "[REDACTED_AWS_KEY]"),
-]
+from app.security.sanitizer import redact_text
 
 
 class SecretRedactingFilter(logging.Filter):
@@ -16,9 +11,7 @@ class SecretRedactingFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             message = record.getMessage()
-            redacted = message
-            for pattern, replacement in _REDACT_PATTERNS:
-                redacted = pattern.sub(replacement, redacted)
+            redacted = redact_text(message)
             if redacted != message:
                 record.msg = redacted
                 record.args = ()

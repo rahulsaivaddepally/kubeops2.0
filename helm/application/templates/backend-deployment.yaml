@@ -16,21 +16,29 @@ spec:
       labels:
         app: k8s-ops-backend
     spec:
-      serviceAccountName: k8s-ops-remediator
+      serviceAccountName: k8s-ops-discovery
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
+        fsGroup: 1000
       containers:
         - name: backend
           image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
           imagePullPolicy: {{ .Values.backend.image.pullPolicy }}
           ports:
             - containerPort: {{ .Values.backend.service.port }}
+          env:
+            - name: REMEDIATION_TOKEN_PATH
+              value: /var/run/secrets/remediator/token
           envFrom:
             - configMapRef:
                 name: k8s-ops-backend-config
             - secretRef:
                 name: {{ .Values.backend.existingSecretName }}
+          volumeMounts:
+            - name: remediator-token
+              mountPath: /var/run/secrets/remediator
+              readOnly: true
           resources:
             {{- toYaml .Values.backend.resources | nindent 12 }}
           securityContext:
@@ -50,3 +58,10 @@ spec:
               port: {{ .Values.backend.service.port }}
             initialDelaySeconds: 15
             periodSeconds: 20
+      volumes:
+        - name: remediator-token
+          secret:
+            secretName: k8s-ops-remediator-token
+            items:
+              - key: token
+                path: token

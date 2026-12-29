@@ -157,7 +157,7 @@ class RemediationRecord(Base):
     applied_patch: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
     response_summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
     error_message: Mapped[str] = mapped_column(Text, default="", nullable=False)
-    executed_by: Mapped[str] = mapped_column(String(120), default="remediation-executor", nullable=False)
+    executed_by: Mapped[str] = mapped_column(String(255), default="remediation-executor", nullable=False)
     executed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     report: Mapped["DiagnosticReport"] = relationship(back_populates="remediations")
@@ -178,7 +178,7 @@ class VerificationRecord(Base):
     desired_replicas: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     pods_status: Mapped[List[Dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
     restart_counts: Mapped[Dict[str, int]] = mapped_column(JSON, default=dict, nullable=False)
-    health_check_status: Mapped[str] = mapped_column(String(60), default="not_checked", nullable=False)
+    health_check_status: Mapped[str] = mapped_column(String(255), default="not_checked", nullable=False)
     resolved: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     recovery_report: Mapped[str] = mapped_column(Text, default="", nullable=False)
     verified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
@@ -192,7 +192,7 @@ class AuditLog(Base):
     __tablename__ = "audit_logs"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    actor: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
+    actor: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     action: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
     resource_type: Mapped[str] = mapped_column(String(80), nullable=False)
     resource_name: Mapped[str] = mapped_column(String(253), nullable=False)

@@ -9,7 +9,7 @@ data:
   K8S_MODE: "incluster"
   AI_PROVIDER: "mock"
   AWS_REGION: "us-east-1"
-  BEDROCK_MODEL_ID: "anthropic.claude-3-5-sonnet-20240620-v1:0"
+  BEDROCK_MODEL_ID: "global.anthropic.claude-sonnet-4-6"
   READONLY_NAMESPACES: "dev-team,test-team"
   ALLOWED_NAMESPACES: "dev-team"
   REMEDIATION_ENABLED: "true"

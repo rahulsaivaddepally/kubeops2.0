@@ -42,11 +42,22 @@ def reconfigure_engine(database_url: str) -> None:
 
 
 def init_db() -> None:
-    """Create database tables if they do not exist (use Alembic in production)."""
-    # Import models so SQLAlchemy registers metadata before create_all.
-    from app.database import models  # noqa: F401
+    """Apply Alembic migrations to head (single source of schema truth)."""
+    from pathlib import Path
 
-    Base.metadata.create_all(bind=engine)
+    from alembic import command
+    from alembic.config import Config
+
+    app_dir = Path(__file__).resolve().parent.parent  # backend/app (or /app/app)
+    ini_path = app_dir.parent / "alembic.ini"
+    migrations_dir = app_dir.parent.parent / "database" / "migrations"
+    if not migrations_dir.exists():
+        migrations_dir = Path("/database/migrations")
+
+    alembic_cfg = Config(str(ini_path))
+    alembic_cfg.set_main_option("script_location", str(migrations_dir))
+    alembic_cfg.set_main_option("sqlalchemy.url", get_settings().database_url)
+    command.upgrade(alembic_cfg, "head")
 
 
 def get_db() -> Generator[Session, None, None]:

@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_orchestrator
+from app.api.deps import get_orchestrator, verify_operator_token
 from app.config import get_settings
 from app.database.session import get_db
 from app.orchestrator.workflow import OperationsWorkflowOrchestrator
@@ -25,7 +25,7 @@ def readiness_check(db: Session = Depends(get_db)):
     return {"status": "ready", "database": "connected"}
 
 
-@router.get("/system/info")
+@router.get("/system/info", dependencies=[Depends(verify_operator_token)])
 def system_info(orchestrator: OperationsWorkflowOrchestrator = Depends(get_orchestrator)):
     """Non-sensitive runtime status shown in the React dashboard header."""
     settings = get_settings()

@@ -22,10 +22,31 @@ SENSITIVE_KEY_MARKERS = (
     "database_url",
 )
 
-_VALUE_PATTERNS = [
+SECRET_TEXT_PATTERNS = [
     (re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"AKIA[0-9A-Z]{16}"), "[REDACTED_AWS_KEY]"),
-    (re.compile(r"(-----BEGIN [A-Z ]+PRIVATE KEY-----)[\s\S]*?(-----END [A-Z ]+PRIVATE KEY-----)"), r"\1\n[REDACTED]\n\2"),
+    (
+        re.compile(r"(-----BEGIN [A-Z ]+PRIVATE KEY-----)[\s\S]*?(-----END [A-Z ]+PRIVATE KEY-----)"),
+        r"\1\n[REDACTED]\n\2",
+    ),
+    # Embedded credentials in URIs (postgres://user:pass@host, postgresql+psycopg://..., mysql://..., redis://...)
+    (re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^:/\s]+:)([^@\s]+)(@)"), r"\1[REDACTED]\3"),
+    # Quoted JSON or key-value secrets: "password": "...", api_key="...", secret: '...'
+    (
+        re.compile(
+            r'(["\']?\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret|authorization)\b["\']?\s*[:=]\s*["\'])([^"\']+)(["\'])',
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]\3",
+    ),
+    # Unquoted key-value secrets: password=foo, api_key=bar, token=abc.def
+    (
+        re.compile(
+            r'(\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret)\b\s*[:=]\s*)([^\s,;}"\']+)',
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
 ]
 
 
@@ -39,7 +60,7 @@ def redact_text(text: str) -> str:
     if not text:
         return text
     cleaned = text
-    for pattern, replacement in _VALUE_PATTERNS:
+    for pattern, replacement in SECRET_TEXT_PATTERNS:
         cleaned = pattern.sub(replacement, cleaned)
     return cleaned
 

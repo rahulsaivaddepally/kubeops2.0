@@ -37,6 +37,7 @@ from app.database.models import (
     DiagnosticReport,
     Operator,
     Recommendation,
+    RemediationRecord,
     VerificationRecord,
 )
 from app.kubernetes.cluster_client import KubernetesClusterClient
@@ -82,7 +83,6 @@ class OperationsWorkflowOrchestrator:
         )
 
         self.analysis_graph = self._build_analysis_graph()
-        self.post_approval_graph = self._build_post_approval_graph()
 
     def _build_analysis_graph(self):
         graph = StateGraph(OperationsState)
@@ -108,17 +108,6 @@ class OperationsWorkflowOrchestrator:
             },
         )
         graph.add_edge("human_approval", END)
-        graph.add_edge("final_report", END)
-        return graph.compile()
-
-    def _build_post_approval_graph(self):
-        graph = StateGraph(OperationsState)
-        graph.add_node("remediation", self._node_remediation_placeholder)
-        graph.add_node("verification", self._node_verification)
-        graph.add_node("final_report", self._node_final_report)
-
-        graph.set_entry_point("verification")
-        graph.add_edge("verification", "final_report")
         graph.add_edge("final_report", END)
         return graph.compile()
 
@@ -165,28 +154,10 @@ class OperationsWorkflowOrchestrator:
         }
 
     @staticmethod
-    def _node_remediation_placeholder(state: OperationsState) -> Dict[str, Any]:
-        return state
-
-    def _node_verification(self, state: OperationsState) -> Dict[str, Any]:
-        targets = [r["name"] for r in state.get("remediation_results", []) if r.get("status") == "succeeded"]
-        if not targets:
-            return {
-                "verification": {
-                    "agent": "verification_agent",
-                    "namespace": state["namespace"],
-                    "all_resolved": False,
-                    "verifications": [],
-                },
-                "status": "verification_skipped",
-            }
-        verification = self.verification_agent.run(namespace=state["namespace"], deployment_names=targets)
-        return {"verification": verification, "status": "verified"}
-
-    @staticmethod
     def _node_final_report(state: OperationsState) -> Dict[str, Any]:
         incidents = state.get("diagnostics", {}).get("incidents", [])
         proposals = state.get("policy", {}).get("validated_proposals", [])
+        manual_actions = state.get("manifest", {}).get("manual_actions", [])
         verification = state.get("verification") or {}
         approval_status = state.get("approval_status", "not_required")
 
@@ -207,6 +178,12 @@ class OperationsWorkflowOrchestrator:
                 "Human review required — no remediation scheduled."
             )
             status = "policy_blocked"
+        elif manual_actions and not proposals:
+            summary = (
+                f"Found {len(incidents)} incident(s) requiring manual action; no automatic patch was proposed. "
+                "Review diagnosis evidence."
+            )
+            status = "manual_action_required"
         else:
             summary = f"Workflow finished with {len(incidents)} incident(s) detected."
             status = "completed"
@@ -282,6 +259,21 @@ class OperationsWorkflowOrchestrator:
             incident_map[inc["deployment_name"]] = row
 
         # Persist recommendations (old vs proposed YAML + policy checks)
+        # First supersede older pending recommendations for the same target(s)
+        supersede_query = db.query(Recommendation).filter(
+            Recommendation.namespace == namespace,
+            Recommendation.approval_status == "pending",
+        )
+        if target_deployment:
+            supersede_query = supersede_query.filter(Recommendation.resource_name == target_deployment)
+        else:
+            proposal_names = [prop["resource_name"] for prop in validated]
+            if proposal_names:
+                supersede_query = supersede_query.filter(Recommendation.resource_name.in_(proposal_names))
+        superseded_count = supersede_query.update({"approval_status": "superseded"}, synchronize_session="fetch")
+        if superseded_count:
+            logger.info("Superseded %d older pending recommendation(s) in namespace '%s'.", superseded_count, namespace)
+
         for prop in validated:
             linked_inc = incident_map.get(prop["resource_name"])
             rec = Recommendation(
@@ -320,6 +312,7 @@ class OperationsWorkflowOrchestrator:
                 "status": report.status,
                 "incidents": len(diagnostics.get("incidents", [])),
                 "recommendations": len(validated),
+                "superseded_previous": superseded_count,
                 "data_source": report.data_source,
             },
         )
@@ -332,7 +325,7 @@ class OperationsWorkflowOrchestrator:
         operator_name: str,
         comment: str = "",
     ) -> Dict[str, Any]:
-        """Record human approval, execute controlled remediation, and run Verification Agent."""
+        """Atomically claim approval, execute controlled remediation, and verify recovery."""
         rec = db.query(Recommendation).filter(Recommendation.id == recommendation_id).first()
         if not rec:
             raise LookupError(f"Recommendation #{recommendation_id} not found.")
@@ -342,17 +335,31 @@ class OperationsWorkflowOrchestrator:
             raise PermissionError("Cannot approve a recommendation that failed security policy validation.")
 
         operator = self._get_or_create_operator(db, operator_name)
+
+        # Atomic conditional UPDATE prevents double-execution under concurrent requests
+        claimed = (
+            db.query(Recommendation)
+            .filter(
+                Recommendation.id == recommendation_id,
+                Recommendation.approval_status == "pending",
+            )
+            .update({"approval_status": "approved"}, synchronize_session="fetch")
+        )
+        if claimed == 0:
+            db.rollback()
+            raise ValueError(f"Recommendation #{recommendation_id} is no longer pending and cannot be approved.")
+
         approval = ApprovalRecord(
             recommendation_id=rec.id,
             operator_id=operator.id,
-            operator_name=operator_name,
+            operator_name=str(operator_name)[:120],
             decision="approved",
             comment=comment,
         )
-        rec.approval_status = "approved"
         db.add(approval)
         db.commit()
         db.refresh(approval)
+        db.refresh(rec)
 
         record_audit_event(
             db,
@@ -369,52 +376,74 @@ class OperationsWorkflowOrchestrator:
         rem_result = self.remediation_executor.execute_approved_recommendation(
             db=db,
             recommendation=rec,
-            actor=f"executor(approved_by={operator_name})",
+            actor=f"executor(approved_by={operator_name})"[:255],
         )
 
-        # Resume LangGraph post-approval subgraph (Verification -> Final Report)
         report = db.query(DiagnosticReport).filter(DiagnosticReport.id == rec.report_id).first()
         prior_state = dict(report.state_snapshot or {}) if report else {}
-        prior_state.update(
-            {
-                "namespace": rec.namespace,
-                "approval_status": "approved",
-                "approval_decision_by": operator_name,
-                "approval_comment": comment,
-                "remediation_results": [rem_result],
-            }
-        )
-        post_state = self.post_approval_graph.invoke(prior_state)
+        accumulated_rems = list(prior_state.get("remediation_results") or [])
+        accumulated_rems.append(rem_result)
 
-        # Persist verification record(s)
-        verification_data = post_state.get("verification", {})
-        saved_verifications = []
-        for v in verification_data.get("verifications", []):
-            v_row = VerificationRecord(
-                report_id=rec.report_id,
-                namespace=v["namespace"],
-                deployment_name=v["deployment_name"],
-                deployment_ready=v["deployment_ready"],
-                ready_replicas=v["ready_replicas"],
-                desired_replicas=v["desired_replicas"],
-                pods_status=v["pods_status"],
-                restart_counts=v["restart_counts"],
-                health_check_status=v["health_check_status"],
-                resolved=v["resolved"],
-                recovery_report=v["recovery_report"],
+        saved_verifications: List[Dict[str, Any]] = []
+        if rem_result["status"] == "succeeded":
+            prior_state.update(
+                {
+                    "namespace": rec.namespace,
+                    "approval_status": "approved",
+                    "approval_decision_by": operator_name,
+                    "approval_comment": comment,
+                    "remediation_results": accumulated_rems,
+                }
             )
-            db.add(v_row)
-            saved_verifications.append(v)
+            # Verify only the newly remediated target
+            verification_data = self.verification_agent.run(
+                namespace=rec.namespace,
+                deployment_names=[rem_result["name"]],
+            )
+            prior_state["verification"] = verification_data
 
-            if v["resolved"] and rec.incident_id:
-                inc = db.query(DetectedIncident).filter(DetectedIncident.id == rec.incident_id).first()
-                if inc:
-                    inc.status = "resolved"
+            for v in verification_data.get("verifications", []):
+                v_row = VerificationRecord(
+                    report_id=rec.report_id,
+                    namespace=v["namespace"],
+                    deployment_name=v["deployment_name"],
+                    deployment_ready=v["deployment_ready"],
+                    ready_replicas=v["ready_replicas"],
+                    desired_replicas=v["desired_replicas"],
+                    pods_status=v["pods_status"],
+                    restart_counts=v["restart_counts"],
+                    health_check_status=str(v["health_check_status"])[:255],
+                    resolved=v["resolved"],
+                    recovery_report=v["recovery_report"],
+                )
+                db.add(v_row)
+                saved_verifications.append(v)
 
+                if v["resolved"] and rec.incident_id:
+                    inc = db.query(DetectedIncident).filter(DetectedIncident.id == rec.incident_id).first()
+                    if inc:
+                        inc.status = "resolved"
+        else:
+            # Remediation failed or was denied: allow a retry that requires a NEW explicit approval.
+            rec.approval_status = "pending"
+            prior_state.update(
+                {
+                    "namespace": rec.namespace,
+                    "approval_status": "awaiting_approval",
+                    "approval_decision_by": operator_name,
+                    "approval_comment": comment,
+                    "remediation_results": accumulated_rems,
+                }
+            )
+
+        db.flush()
         if report:
-            report.status = post_state.get("status", "resolved" if rem_result["status"] == "succeeded" else "failed")
-            report.summary = post_state.get("final_report", rem_result.get("summary") or rem_result.get("error", ""))
-            report.state_snapshot = dict(post_state)
+            derived_status, derived_summary = self._derive_report_status_and_summary(db, report)
+            report.status = derived_status
+            report.summary = derived_summary
+            prior_state["status"] = derived_status
+            prior_state["final_report"] = derived_summary
+            report.state_snapshot = prior_state
 
         db.commit()
 
@@ -434,7 +463,7 @@ class OperationsWorkflowOrchestrator:
         operator_name: str,
         comment: str = "",
     ) -> Dict[str, Any]:
-        """Record human rejection so NO modification is applied to the cluster."""
+        """Atomically record human rejection so NO modification is applied to the cluster."""
         rec = db.query(Recommendation).filter(Recommendation.id == recommendation_id).first()
         if not rec:
             raise LookupError(f"Recommendation #{recommendation_id} not found.")
@@ -442,36 +471,41 @@ class OperationsWorkflowOrchestrator:
             raise ValueError(f"Recommendation #{recommendation_id} is '{rec.approval_status}' and cannot be rejected.")
 
         operator = self._get_or_create_operator(db, operator_name)
+
+        claimed = (
+            db.query(Recommendation)
+            .filter(
+                Recommendation.id == recommendation_id,
+                Recommendation.approval_status == "pending",
+            )
+            .update({"approval_status": "rejected"}, synchronize_session="fetch")
+        )
+        if claimed == 0:
+            db.rollback()
+            raise ValueError(f"Recommendation #{recommendation_id} is no longer pending and cannot be rejected.")
+
         approval = ApprovalRecord(
             recommendation_id=rec.id,
             operator_id=operator.id,
-            operator_name=operator_name,
+            operator_name=str(operator_name)[:120],
             decision="rejected",
             comment=comment,
         )
-        rec.approval_status = "rejected"
         db.add(approval)
+        db.flush()
 
         report = db.query(DiagnosticReport).filter(DiagnosticReport.id == rec.report_id).first()
         if report:
-            # Keep awaiting_approval only if other pending recommendations remain
-            other_pending = (
-                db.query(Recommendation)
-                .filter(
-                    Recommendation.report_id == report.id,
-                    Recommendation.id != rec.id,
-                    Recommendation.approval_status == "pending",
-                )
-                .count()
-            )
-            if other_pending == 0:
-                report.status = "rejected"
-                report.summary = f"Recommendation rejected by '{operator_name}'. No cluster changes applied."
-                snapshot = dict(report.state_snapshot or {})
-                snapshot["approval_status"] = "rejected"
-                snapshot["approval_decision_by"] = operator_name
-                snapshot["approval_comment"] = comment
-                report.state_snapshot = snapshot
+            derived_status, derived_summary = self._derive_report_status_and_summary(db, report)
+            report.status = derived_status
+            report.summary = derived_summary
+            snapshot = dict(report.state_snapshot or {})
+            snapshot["approval_status"] = derived_status
+            snapshot["approval_decision_by"] = operator_name
+            snapshot["approval_comment"] = comment
+            snapshot["status"] = derived_status
+            snapshot["final_report"] = derived_summary
+            report.state_snapshot = snapshot
 
         db.commit()
         db.refresh(approval)
@@ -492,7 +526,97 @@ class OperationsWorkflowOrchestrator:
             "decision": "rejected",
             "operator_name": operator_name,
             "comment": comment,
+            "report_status": report.status if report else "unknown",
         }
+
+    @staticmethod
+    def _derive_report_status_and_summary(db: Session, report: DiagnosticReport) -> tuple[str, str]:
+        """Derive overall report status from ALL of its recommendations and latest outcomes."""
+        recs = (
+            db.query(Recommendation)
+            .filter(Recommendation.report_id == report.id)
+            .order_by(Recommendation.id.asc())
+            .all()
+        )
+        if not recs:
+            return report.status, report.summary
+
+        fresh_pending = 0
+        failed_errors: List[str] = []
+        succeeded_resolved = 0
+        succeeded_incomplete = 0
+        rejected = 0
+        blocked = 0
+        recovery_notes: List[str] = []
+
+        for r in recs:
+            latest_rem = (
+                db.query(RemediationRecord)
+                .filter(RemediationRecord.recommendation_id == r.id)
+                .order_by(RemediationRecord.id.desc())
+                .first()
+            )
+            if r.approval_status == "pending":
+                if latest_rem and latest_rem.status in ("failed", "denied"):
+                    err = latest_rem.error_message or f"Remediation {latest_rem.status} for '{r.resource_name}'."
+                    failed_errors.append(f"{r.resource_name}: {err}")
+                else:
+                    fresh_pending += 1
+            elif r.approval_status == "approved":
+                if latest_rem and latest_rem.status == "succeeded":
+                    latest_ver = (
+                        db.query(VerificationRecord)
+                        .filter(
+                            VerificationRecord.report_id == report.id,
+                            VerificationRecord.deployment_name == r.resource_name,
+                        )
+                        .order_by(VerificationRecord.id.desc())
+                        .first()
+                    )
+                    if latest_ver and latest_ver.resolved:
+                        succeeded_resolved += 1
+                        recovery_notes.append(latest_ver.recovery_report)
+                    else:
+                        succeeded_incomplete += 1
+                        if latest_ver:
+                            recovery_notes.append(latest_ver.recovery_report)
+                elif latest_rem and latest_rem.status in ("failed", "denied"):
+                    err = latest_rem.error_message or f"Remediation {latest_rem.status} for '{r.resource_name}'."
+                    failed_errors.append(f"{r.resource_name}: {err}")
+            elif r.approval_status == "rejected":
+                rejected += 1
+            elif r.approval_status == "blocked_by_policy":
+                blocked += 1
+
+        total = len(recs)
+        succeeded_total = succeeded_resolved + succeeded_incomplete
+
+        if fresh_pending > 0:
+            return (
+                "awaiting_approval",
+                f"{fresh_pending} of {total} recommendation(s) still awaiting human approval "
+                f"({succeeded_resolved} resolved, {rejected} rejected).",
+            )
+        if failed_errors:
+            return (
+                "remediation_failed",
+                "Remediation failed — retry requires a new human approval. " + " | ".join(failed_errors),
+            )
+        if succeeded_resolved == total:
+            return "resolved", " ".join(recovery_notes) or "All recommendations applied and verified healthy."
+        if succeeded_total > 0:
+            summary = (
+                f"Partially resolved: {succeeded_resolved} resolved, {succeeded_incomplete} incomplete, "
+                f"{rejected} rejected, {blocked} policy-blocked."
+            )
+            if recovery_notes:
+                summary += " " + " ".join(recovery_notes)
+            return "partially_resolved", summary
+        if rejected > 0:
+            return "rejected", f"{rejected} recommendation(s) rejected. No cluster changes applied."
+        if blocked == total:
+            return "policy_blocked", "All recommendations were blocked by security/RBAC policy."
+        return report.status, report.summary
 
     @staticmethod
     def _get_or_create_operator(db: Session, username: str) -> Operator:

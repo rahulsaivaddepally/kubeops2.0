@@ -25,7 +25,7 @@ def test_full_workflow_pause_approve_remediate_and_verify(test_settings, mock_cl
     assert len(recs) == 1
     assert recs[0].policy_passed is True
     assert recs[0].approval_status == "pending"
-    assert "nginx:1.27-alpine" in recs[0].proposed_yaml
+    assert "nginxinc/nginx-unprivileged:1.27-alpine" in recs[0].proposed_yaml
 
     # Step 2: Explicit human approval resumes remediation & verification
     outcome = orchestrator.approve_and_resume(

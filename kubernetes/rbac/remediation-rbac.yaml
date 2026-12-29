@@ -14,6 +14,15 @@ metadata:
   annotations:
     app.kubernetes.io/component: remediation-executor
 ---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: k8s-ops-remediator-token
+  namespace: k8s-ops
+  annotations:
+    kubernetes.io/service-account.name: k8s-ops-remediator
+type: kubernetes.io/service-account-token
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:

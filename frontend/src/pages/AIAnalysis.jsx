@@ -7,18 +7,26 @@ import ErrorState from "../components/ErrorState";
 import EmptyState from "../components/EmptyState";
 
 export default function AIAnalysis() {
+  const [reports, setReports] = useState([]);
+  const [selectedReportId, setSelectedReportId] = useState(null);
   const [report, setReport] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
-  const load = async () => {
+  const load = async (pickId = null) => {
     setLoading(true);
     setError("");
     try {
       const list = await api.listWorkflows();
-      if (list[0]) {
-        const detail = await api.getWorkflowDetail(list[0].id);
+      setReports(list);
+      const targetId = pickId || list[0]?.id;
+      if (targetId) {
+        setSelectedReportId(targetId);
+        const detail = await api.getWorkflowDetail(targetId);
         setReport(detail);
+      } else {
+        setSelectedReportId(null);
+        setReport(null);
       }
     } catch (err) {
       setError(err.message);
@@ -59,6 +67,18 @@ export default function AIAnalysis() {
           </p>
         </div>
         <div className="row-actions">
+          {reports.length > 0 && (
+            <select
+              value={selectedReportId || ""}
+              onChange={(e) => load(Number(e.target.value))}
+            >
+              {reports.map((r) => (
+                <option key={r.id} value={r.id}>
+                  Report #{r.id} ({r.namespace} - {r.status})
+                </option>
+              ))}
+            </select>
+          )}
           <span className="pill">Provider: {report.ai_provider}</span>
           <span className="pill">
             Prometheus: {report.prometheus_available ? "Live Metrics" : "Offline (Estimates Labeled)"}

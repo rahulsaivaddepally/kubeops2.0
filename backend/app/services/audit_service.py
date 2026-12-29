@@ -20,7 +20,7 @@ def record_audit_event(
 ) -> AuditLog:
     """Persist a sanitized audit log entry (never stores raw secrets)."""
     entry = AuditLog(
-        actor=actor,
+        actor=str(actor)[:255],
         action=action,
         resource_type=resource_type,
         resource_name=resource_name,

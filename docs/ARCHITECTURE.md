@@ -104,7 +104,7 @@ flowchart TD
 - `kubernetes/failure-scenarios/` — 4 independent, low-resource YAML files for CrashLoopBackOff, ImagePullBackOff, Pending, and OOMKilled.
 - `kubernetes/monitoring/` — Helm values for Prometheus/Grafana & Metrics Server + provisionable Grafana dashboard JSON.
 - `helm/application/` — Configurable Helm chart for deploying backend/frontend/RBAC/ingress on EKS.
-- `database/schema.sql` & `database/migrations/` — PostgreSQL DDL + Alembic initial migration.
+- `database/migrations/` — Alembic migrations (single source of schema truth).
 - `scripts/` — Shell helpers for build/push, deploy, RBAC verify, and cleanup.
 - `.github/workflows/build-and-push.yml` — Automated tests + AWS ECR push via secure OIDC.
 - `tests/` & `backend/tests/` — Automated Pytest suites proving discovery, diagnostics, policy, RBAC denial, workflow pause/resume, and API endpoints.

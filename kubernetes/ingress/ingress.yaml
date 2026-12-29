@@ -5,7 +5,9 @@ metadata:
   name: k8s-ops-ingress
   namespace: k8s-ops
   annotations:
-    alb.ingress.kubernetes.io/scheme: internet-facing
+    # Default to internal VPC load balancer for safety. Switch to internet-facing
+    # only when TLS (ACM) and strong authentication are configured.
+    alb.ingress.kubernetes.io/scheme: internal
     alb.ingress.kubernetes.io/target-type: ip
     alb.ingress.kubernetes.io/healthcheck-path: /
 spec:

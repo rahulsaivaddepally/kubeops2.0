@@ -32,6 +32,8 @@ class DiscoveryAgent:
 
         if target_deployment:
             deployments = [d for d in deployments if d["name"] == target_deployment]
+            if not deployments:
+                raise LookupError(f"Deployment '{target_deployment}' not found in namespace '{namespace}'.")
             pods = [p for p in pods if p["deployment"] == target_deployment]
             pod_names = {p["name"] for p in pods}
             events = [

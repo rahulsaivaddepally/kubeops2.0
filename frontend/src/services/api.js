@@ -1,18 +1,51 @@
 /**
  * Centralized REST API client for communicating with the FastAPI backend.
- * No Kubernetes credentials or secrets are ever stored in the browser.
+ * No Kubernetes credentials or backend API tokens are ever baked into the build.
+ * An optional operator API token is stored strictly in memory / sessionStorage.
  */
 
 const BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/$/, "");
+const TOKEN_STORAGE_KEY = "k8s_ops_api_token";
+let inMemoryToken = "";
+
+export function getApiToken() {
+  if (inMemoryToken) return inMemoryToken;
+  try {
+    return window.sessionStorage.getItem(TOKEN_STORAGE_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setApiToken(token) {
+  const cleaned = (token || "").trim();
+  inMemoryToken = cleaned;
+  try {
+    if (cleaned) {
+      window.sessionStorage.setItem(TOKEN_STORAGE_KEY, cleaned);
+    } else {
+      window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage unavailability; in-memory token still works for this tab.
+  }
+}
+
+export function clearApiToken() {
+  setApiToken("");
+}
 
 async function request(path, options = {}) {
   const url = `${BASE_URL}${path}`;
+  const token = getApiToken();
+  const headers = {
+    "Content-Type": "application/json",
+    ...(token ? { "X-API-Token": token } : {}),
+    ...(options.headers || {}),
+  };
   const response = await fetch(url, {
-    headers: {
-      "Content-Type": "application/json",
-      ...(options.headers || {}),
-    },
     ...options,
+    headers,
   });
 
   if (!response.ok) {
@@ -69,9 +102,20 @@ export const api = {
     }),
 
   getHistoryReports: () => request("/api/history/reports"),
-  getHistoryIncidents: (severity = "") =>
-    request(`/api/history/incidents${severity ? `?severity=${encodeURIComponent(severity)}` : ""}`),
+  getHistoryIncidents: (severity = "", namespace = "") => {
+    const params = new URLSearchParams();
+    if (severity) params.set("severity", severity);
+    if (namespace) params.set("namespace", namespace);
+    const qs = params.toString();
+    return request(`/api/history/incidents${qs ? `?${qs}` : ""}`);
+  },
   getHistoryRemediations: () => request("/api/history/remediations"),
   getHistoryVerifications: () => request("/api/history/verifications"),
-  getAuditLogs: () => request("/api/history/audit-logs"),
+  getAuditLogs: (namespace = "", outcome = "") => {
+    const params = new URLSearchParams();
+    if (namespace) params.set("namespace", namespace);
+    if (outcome) params.set("outcome", outcome);
+    const qs = params.toString();
+    return request(`/api/history/audit-logs${qs ? `?${qs}` : ""}`);
+  },
 };

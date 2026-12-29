@@ -20,6 +20,8 @@ def api_client(tmp_path):
     os.environ["AI_PROVIDER"] = "mock"
     os.environ["ALLOWED_NAMESPACES"] = "dev-team"
     os.environ["READONLY_NAMESPACES"] = "dev-team,test-team,default"
+    os.environ["API_AUTH_TOKEN"] = ""
+    os.environ["APP_ENV"] = "test"
 
     from app.config import get_settings
     get_settings.cache_clear()
@@ -34,7 +36,6 @@ def api_client(tmp_path):
     reset_mock_cluster()
 
     from app.main import app
-    db_session_module.Base.metadata.create_all(bind=db_session_module.engine)
 
     with TestClient(app) as client:
         yield client

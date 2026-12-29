@@ -3,7 +3,7 @@
 from contextlib import asynccontextmanager
 import logging
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -14,7 +14,8 @@ from app.api import (
     routes_history,
     routes_workflows,
 )
-from app.config import get_settings
+from app.api.deps import verify_operator_token
+from app.config import Settings, get_settings
 from app.database.session import init_db
 from app.logging_config import configure_logging
 
@@ -23,19 +24,30 @@ configure_logging(settings.log_level)
 logger = logging.getLogger(__name__)
 
 
+def validate_startup_security(cfg: Settings) -> None:
+    """Refuse to start in production without an API_AUTH_TOKEN configured."""
+    if cfg.app_env.lower().strip() == "production" and not cfg.api_auth_token.strip():
+        raise RuntimeError(
+            "Refusing to start in production without API_AUTH_TOKEN set. "
+            "Set a strong API_AUTH_TOKEN via environment variable or AWS Secrets Manager."
+        )
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    current_settings = get_settings()
+    validate_startup_security(current_settings)
     logger.info(
         "Starting %s (env=%s, k8s_mode=%s, ai_provider=%s, allowed_ns=%s)",
-        settings.app_name,
-        settings.app_env,
-        settings.k8s_mode,
-        settings.ai_provider,
-        settings.allowed_namespace_list,
+        current_settings.app_name,
+        current_settings.app_env,
+        current_settings.k8s_mode,
+        current_settings.ai_provider,
+        current_settings.allowed_namespace_list,
     )
     init_db()
     yield
-    logger.info("Shutting down %s", settings.app_name)
+    logger.info("Shutting down %s", current_settings.app_name)
 
 
 app = FastAPI(
@@ -67,11 +79,12 @@ async def global_exception_handler(request: Request, exc: Exception):
     )
 
 
+_auth_dep = [Depends(verify_operator_token)]
 app.include_router(routes_health.router)
-app.include_router(routes_cluster.router)
-app.include_router(routes_workflows.router)
-app.include_router(routes_approvals.router)
-app.include_router(routes_history.router)
+app.include_router(routes_cluster.router, dependencies=_auth_dep)
+app.include_router(routes_workflows.router, dependencies=_auth_dep)
+app.include_router(routes_approvals.router, dependencies=_auth_dep)
+app.include_router(routes_history.router, dependencies=_auth_dep)
 
 
 @app.get("/")

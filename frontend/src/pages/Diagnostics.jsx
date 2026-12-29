@@ -53,6 +53,11 @@ export default function Diagnostics() {
 
   useEffect(() => {
     loadReports();
+    const onDiagnosisCreated = (event) => {
+      loadReports(event?.detail?.reportId || null);
+    };
+    window.addEventListener("k8sops:diagnosis-created", onDiagnosisCreated);
+    return () => window.removeEventListener("k8sops:diagnosis-created", onDiagnosisCreated);
   }, []);
 
   const handleRun = async () => {

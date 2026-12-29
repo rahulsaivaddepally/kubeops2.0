@@ -46,6 +46,10 @@ spec:
           image: postgres:16-alpine
           ports:
             - containerPort: 5432
+          env:
+            # Store PostgreSQL files in a subdirectory to avoid initdb failure from EBS lost+found
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
           envFrom:
             - secretRef:
                 name: postgres-credentials

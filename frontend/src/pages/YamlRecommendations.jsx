@@ -15,10 +15,17 @@ export default function YamlRecommendations() {
   const [error, setError] = useState("");
 
   const loadYaml = async (reportId) => {
-    const res = await api.getWorkflowYaml(reportId);
-    const list = res.recommendations || [];
-    setRecs(list);
-    setSelectedRecId(list[0]?.id ?? null);
+    setError("");
+    try {
+      const res = await api.getWorkflowYaml(reportId);
+      const list = res.recommendations || [];
+      setRecs(list);
+      setSelectedRecId(list[0]?.id ?? null);
+    } catch (err) {
+      setError(err.message);
+      setRecs([]);
+      setSelectedRecId(null);
+    }
   };
 
   useEffect(() => {
@@ -143,7 +150,11 @@ export default function YamlRecommendations() {
 
               <div className="card">
                 <div className="card-title">Side-by-Side Diff</div>
-                <YamlDiffViewer oldYaml={current.old_yaml} proposedYaml={current.proposed_yaml} />
+                <YamlDiffViewer
+                  oldYaml={current.old_yaml}
+                  proposedYaml={current.proposed_yaml}
+                  diffText={current.diff_text}
+                />
               </div>
             </>
           )}

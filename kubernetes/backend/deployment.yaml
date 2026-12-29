@@ -15,9 +15,10 @@ spec:
       labels:
         app: k8s-ops-backend
     spec:
-      # Uses the dedicated namespace-scoped remediation SA ONLY allowed in `dev-team`.
-      # To isolate discovery even further, mount a separate discovery kubeconfig.
-      serviceAccountName: k8s-ops-remediator
+      # Discovery uses the pod's read-only identity (`k8s-ops-discovery`).
+      # Remediation loads the separate `k8s-ops-remediator` token mounted below,
+      # which has `patch` ONLY on Deployments in `dev-team` and zero access to `test-team`.
+      serviceAccountName: k8s-ops-discovery
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -28,11 +29,18 @@ spec:
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
+          env:
+            - name: REMEDIATION_TOKEN_PATH
+              value: /var/run/secrets/remediator/token
           envFrom:
             - configMapRef:
                 name: k8s-ops-backend-config
             - secretRef:
                 name: k8s-ops-backend-secrets
+          volumeMounts:
+            - name: remediator-token
+              mountPath: /var/run/secrets/remediator
+              readOnly: true
           resources:
             requests:
               cpu: 150m
@@ -57,3 +65,10 @@ spec:
               port: 8000
             initialDelaySeconds: 15
             periodSeconds: 20
+      volumes:
+        - name: remediator-token
+          secret:
+            secretName: k8s-ops-remediator-token
+            items:
+              - key: token
+                path: token

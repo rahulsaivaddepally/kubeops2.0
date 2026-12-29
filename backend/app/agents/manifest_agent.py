@@ -2,7 +2,17 @@
 
 Generates corrected Kubernetes Deployment YAML recommendations, structured
 patch proposals, and side-by-side diffs with clear beginner explanations.
-CRITICAL: This agent NEVER directly applies changes to the cluster.
+
+Safety guarantees:
+- NEVER directly applies changes to the cluster.
+- NEVER guesses or substitutes arbitrary container images outside the built-in
+  mock demo scenario.
+- NEVER injects `CRASH_ON_START=false` unless that env var already exists and
+  is set to `true`.
+- NEVER alters resources or removes `nodeSelector` unless scheduler events
+  actually support that change.
+- Emits NO Recommendation (returns `manual_actions` instead) when there is
+  no safe, evidence-backed change to apply.
 """
 
 from copy import deepcopy
@@ -12,6 +22,33 @@ from typing import Any, Dict, List
 from app.services.yaml_utils import clean_k8s_manifest, to_yaml, unified_diff
 
 logger = logging.getLogger(__name__)
+
+# Built-in mock demo ImagePullBackOff replacement (runs cleanly as non-root UID 1000 on port 8080)
+_MOCK_DEMO_BROKEN_IMAGE = "nginx:this-tag-does-not-exist-999"
+_MOCK_DEMO_FIXED_IMAGE = "nginxinc/nginx-unprivileged:1.27-alpine"
+
+
+def _find_container(containers: List[Dict[str, Any]], target_name: str | None) -> Dict[str, Any] | None:
+    if not containers:
+        return None
+    if target_name:
+        for container in containers:
+            if container.get("name") == target_name:
+                return container
+        return None
+    return containers[0]
+
+
+def _collect_scheduling_text(incident: Dict[str, Any], discovery: Dict[str, Any]) -> str:
+    parts: List[str] = []
+    for ev in incident.get("evidence") or []:
+        parts.append(str(ev.get("detail") or ""))
+    pod_name = incident.get("pod_name")
+    dep_name = incident.get("deployment_name")
+    for ev in discovery.get("events") or []:
+        if ev.get("involved_object") in (pod_name, dep_name):
+            parts.append(str(ev.get("message") or ""))
+    return " ".join(parts).lower()
 
 
 class ManifestAgent:
@@ -27,31 +64,51 @@ class ManifestAgent:
     ) -> Dict[str, Any]:
         manifests = discovery.get("manifests", {})
         incidents = diagnostics.get("incidents", [])
-        cap_by_dep = {item["deployment"]: item for item in capacity.get("pod_analyses", [])}
+        is_mock = bool(discovery.get("is_mock", False))
+
+        cap_by_dep_container: Dict[tuple[str, str], Dict[str, Any]] = {}
+        cap_by_dep: Dict[str, Dict[str, Any]] = {}
+        for item in capacity.get("pod_analyses", []):
+            dep = item.get("deployment", "")
+            cname = item.get("container", "")
+            if dep:
+                cap_by_dep_container[(dep, cname)] = item
+                cap_by_dep.setdefault(dep, item)
 
         proposals: List[Dict[str, Any]] = []
-        seen_deployments = set()
+        manual_actions: List[Dict[str, Any]] = []
+        seen_targets = set()
 
         for incident in incidents:
             dep_name = incident["deployment_name"]
-            if dep_name in seen_deployments:
+            c_name = incident.get("container_name", "")
+            target_key = (dep_name, c_name, incident.get("failure_type", ""))
+            if target_key in seen_targets:
                 continue
-            seen_deployments.add(dep_name)
+            seen_targets.add(target_key)
 
             raw_manifest = manifests.get(dep_name)
             if not raw_manifest:
-                logger.warning("[%s] Skipping '%s' — Deployment manifest not available.", self.name, dep_name)
+                msg = f"Manual action required: Deployment manifest for '{dep_name}' is not available."
+                manual_actions.append(self._manual_entry(incident, msg))
                 continue
 
             old_clean = clean_k8s_manifest(raw_manifest)
             proposed = deepcopy(old_clean)
-            cap = cap_by_dep.get(dep_name, {})
+            cap = cap_by_dep_container.get((dep_name, c_name)) or cap_by_dep.get(dep_name, {})
 
             changes, patch_json, summary = self._build_fix(
                 manifest=proposed,
                 incident=incident,
                 capacity_item=cap,
+                discovery=discovery,
+                is_mock=is_mock,
             )
+
+            # Never create an approvable Recommendation when there is nothing safe to change
+            if not changes or not patch_json:
+                manual_actions.append(self._manual_entry(incident, summary))
+                continue
 
             old_yaml = to_yaml(old_clean)
             proposed_yaml = to_yaml(proposed)
@@ -63,6 +120,7 @@ class ManifestAgent:
                     "resource_kind": "Deployment",
                     "resource_name": dep_name,
                     "pod_name": incident["pod_name"],
+                    "container_name": c_name,
                     "failure_type": incident["failure_type"],
                     "summary": summary,
                     "old_yaml": old_yaml,
@@ -74,105 +132,159 @@ class ManifestAgent:
                 }
             )
 
-        logger.info("[%s] Generated %d YAML recommendation(s) (read-only; nothing applied).", self.name, len(proposals))
-        return {"agent": self.name, "proposals": proposals}
+        logger.info(
+            "[%s] Generated %d YAML proposal(s) and %d manual action(s) (read-only; nothing applied).",
+            self.name,
+            len(proposals),
+            len(manual_actions),
+        )
+        return {
+            "agent": self.name,
+            "proposals": proposals,
+            "manual_actions": manual_actions,
+        }
+
+    @staticmethod
+    def _manual_entry(incident: Dict[str, Any], summary: str) -> Dict[str, Any]:
+        return {
+            "namespace": incident.get("namespace", ""),
+            "resource_kind": "Deployment",
+            "resource_name": incident.get("deployment_name", ""),
+            "pod_name": incident.get("pod_name", ""),
+            "container_name": incident.get("container_name", ""),
+            "failure_type": incident.get("failure_type", ""),
+            "summary": summary,
+            "evidence": incident.get("evidence", []),
+        }
 
     def _build_fix(
         self,
         manifest: Dict[str, Any],
         incident: Dict[str, Any],
         capacity_item: Dict[str, Any],
+        discovery: Dict[str, Any],
+        is_mock: bool,
     ) -> tuple[List[Dict[str, str]], Dict[str, Any], str]:
         failure_type = incident["failure_type"]
+        dep_name = incident["deployment_name"]
+        target_c_name = incident.get("container_name") or None
         pod_spec = manifest.setdefault("spec", {}).setdefault("template", {}).setdefault("spec", {})
-        containers = pod_spec.setdefault("containers", [])
+        containers = pod_spec.get("containers") or []
         if not containers:
-            return [], {}, "No container specification found."
+            return [], {}, f"Manual action required: Deployment '{dep_name}' has no containers."
 
-        primary = containers[0]
-        c_name = primary.get("name", "app")
-        rec_res = capacity_item.get("recommended", {})
+        target = _find_container(containers, target_c_name)
+        if target is None:
+            return (
+                [],
+                {},
+                (
+                    f"Manual action required: target container '{target_c_name}' was not found in "
+                    f"Deployment '{dep_name}' spec.template.spec.containers."
+                ),
+            )
+
+        c_name = target.get("name", "app")
+        field_prefix = f"spec.template.spec.containers[{c_name}]"
+        rec_res = capacity_item.get("recommended") or {}
         changes: List[Dict[str, str]] = []
         container_patch: Dict[str, Any] = {"name": c_name}
         pod_spec_patch: Dict[str, Any] = {}
 
         if failure_type == "CrashLoopBackOff":
-            env_list = list(primary.get("env") or [])
-            updated = False
-            for entry in env_list:
-                if entry.get("name") == "CRASH_ON_START":
-                    entry["value"] = "false"
-                    updated = True
-                    changes.append(
-                        {
-                            "field": "spec.template.spec.containers[0].env[CRASH_ON_START]",
-                            "before": "true",
-                            "after": "false",
-                            "reason": "Disables the crash-on-start failure flag so the container stays running and passes health checks.",
-                        }
-                    )
-            if not updated:
-                env_list.append({"name": "CRASH_ON_START", "value": "false"})
-                changes.append(
-                    {
-                        "field": "spec.template.spec.containers[0].env[CRASH_ON_START]",
-                        "before": "(unset)",
-                        "after": "false",
-                        "reason": "Ensures container starts in healthy mode without exiting immediately.",
-                    }
+            env_list = list(target.get("env") or [])
+            matched_env = next(
+                (entry for entry in env_list if entry.get("name") == "CRASH_ON_START"),
+                None,
+            )
+            if not matched_env or str(matched_env.get("value", "")).lower() != "true":
+                return (
+                    [],
+                    {},
+                    (
+                        f"Manual action required: CrashLoopBackOff on '{dep_name}/{c_name}' has no "
+                        f"active CRASH_ON_START=true flag. Review container logs and root cause; no "
+                        f"automatic change proposed."
+                    ),
                 )
-            primary["env"] = env_list
+            matched_env["value"] = "false"
+            target["env"] = env_list
             container_patch["env"] = [{"name": "CRASH_ON_START", "value": "false"}]
-            summary = f"Update CrashLoopBackOff configuration for '{incident['deployment_name']}' so the container starts cleanly."
+            changes.append(
+                {
+                    "field": f"{field_prefix}.env[CRASH_ON_START]",
+                    "before": "true",
+                    "after": "false",
+                    "reason": "Disables the existing CRASH_ON_START=true flag so the container stays running.",
+                }
+            )
+            summary = f"Set existing CRASH_ON_START=true to false for '{dep_name}/{c_name}'."
 
         elif failure_type == "ImagePullBackOff":
-            old_image = primary.get("image", "")
-            # Replace clearly broken tag with safe pinned default matching image family
-            if "nginx" in old_image:
-                new_image = "nginx:1.27-alpine"
-            elif "sample-app" in old_image:
-                new_image = "k8s-ops/sample-app:1.0.0"
-            elif ":" in old_image.split("/")[-1]:
-                repo = old_image.rsplit(":", 1)[0]
-                new_image = f"{repo}:latest"
+            old_image = str(target.get("image", ""))
+            # Never guess or substitute arbitrary images. Only the built-in mock demo
+            # has a known verified replacement image.
+            if is_mock and old_image == _MOCK_DEMO_BROKEN_IMAGE:
+                new_image = _MOCK_DEMO_FIXED_IMAGE
+                target["image"] = new_image
+                container_patch["image"] = new_image
+                changes.append(
+                    {
+                        "field": f"{field_prefix}.image",
+                        "before": old_image,
+                        "after": new_image,
+                        "reason": (
+                            "Replaces the mock demo broken image with unprivileged nginx running cleanly "
+                            "as non-root on port 8080."
+                        ),
+                    }
+                )
+                summary = f"Replace invalid demo container image '{old_image}' with '{new_image}'."
             else:
-                new_image = "nginx:1.27-alpine"
-            primary["image"] = new_image
-            container_patch["image"] = new_image
-            changes.append(
-                {
-                    "field": "spec.template.spec.containers[0].image",
-                    "before": old_image,
-                    "after": new_image,
-                    "reason": "Replaces the missing/unpullable image tag with a valid, pinned image reference.",
-                }
-            )
-            summary = f"Replace invalid container image '{old_image}' with '{new_image}'."
+                return (
+                    [],
+                    {},
+                    (
+                        f"Manual action required: cannot guess a valid replacement for image "
+                        f"'{old_image}' in '{dep_name}/{c_name}'. Verify the exact repository, tag, "
+                        f"and registry pull permissions before patching."
+                    ),
+                )
 
         elif failure_type == "Pending":
-            old_reqs = deepcopy((primary.get("resources") or {}).get("requests") or {})
-            old_lims = deepcopy((primary.get("resources") or {}).get("limits") or {})
-            new_resources = {
-                "requests": {
-                    "cpu": rec_res.get("cpu_request", "100m"),
-                    "memory": rec_res.get("memory_request", "128Mi"),
-                },
-                "limits": {
-                    "cpu": rec_res.get("cpu_limit", "300m"),
-                    "memory": rec_res.get("memory_limit", "256Mi"),
-                },
-            }
-            primary["resources"] = new_resources
-            container_patch["resources"] = new_resources
-            changes.append(
-                {
-                    "field": "spec.template.spec.containers[0].resources",
-                    "before": f"requests={old_reqs}, limits={old_lims}",
-                    "after": f"requests={new_resources['requests']}, limits={new_resources['limits']}",
-                    "reason": "Right-sizes resource requests so pods fit cleanly on standard EKS EC2 worker nodes.",
-                }
+            sched_text = _collect_scheduling_text(incident, discovery)
+            insufficient_cpu = "insufficient cpu" in sched_text
+            insufficient_mem = "insufficient memory" in sched_text
+            selector_mismatch = (
+                "node affinity/selector" in sched_text
+                or "nodeselector" in sched_text
             )
-            if pod_spec.get("nodeSelector"):
+
+            if insufficient_cpu or insufficient_mem:
+                old_resources = deepcopy(target.get("resources") or {})
+                old_reqs = dict(old_resources.get("requests") or {})
+                old_lims = dict(old_resources.get("limits") or {})
+                new_reqs = dict(old_reqs)
+                new_lims = dict(old_lims)
+                if insufficient_cpu:
+                    new_reqs["cpu"] = rec_res.get("cpu_request", "100m")
+                    new_lims["cpu"] = rec_res.get("cpu_limit", "300m")
+                if insufficient_mem:
+                    new_reqs["memory"] = rec_res.get("memory_request", "128Mi")
+                    new_lims["memory"] = rec_res.get("memory_limit", "256Mi")
+                new_resources = {"requests": new_reqs, "limits": new_lims}
+                target["resources"] = new_resources
+                container_patch["resources"] = new_resources
+                changes.append(
+                    {
+                        "field": f"{field_prefix}.resources",
+                        "before": f"requests={old_reqs}, limits={old_lims}",
+                        "after": f"requests={new_reqs}, limits={new_lims}",
+                        "reason": "Right-sizes only the resource(s) reported insufficient by scheduler events.",
+                    }
+                )
+
+            if selector_mismatch and pod_spec.get("nodeSelector"):
                 old_sel = pod_spec.pop("nodeSelector")
                 pod_spec_patch["nodeSelector"] = None
                 changes.append(
@@ -180,37 +292,59 @@ class ManifestAgent:
                         "field": "spec.template.spec.nodeSelector",
                         "before": str(old_sel),
                         "after": "(removed)",
-                        "reason": "Removes unsatisfiable nodeSelector constraint blocking pod scheduling.",
+                        "reason": "Removes unsatisfiable nodeSelector reported by FailedScheduling event.",
                     }
                 )
-            summary = f"Right-size scheduling requests and remove unsatisfiable nodeSelector for '{incident['deployment_name']}'."
+
+            if not changes:
+                return (
+                    [],
+                    {},
+                    (
+                        f"Manual action required: Pending pod '{dep_name}' is blocked by scheduling "
+                        f"constraints (e.g. PVC, taint, quota, or unknown reason) that cannot be "
+                        f"safely auto-patched. Inspect FailedScheduling events."
+                    ),
+                )
+            summary = f"Address scheduler-evidenced Pending constraints for '{dep_name}'."
 
         elif failure_type == "OOMKilled":
-            old_mem_limit = ((primary.get("resources") or {}).get("limits") or {}).get("memory", "unset")
+            if not capacity_item.get("can_increase_memory", True) or not capacity_item.get("recommended"):
+                reason = capacity_item.get("basis") or "Current memory limit is already at or above policy maximum."
+                return (
+                    [],
+                    {},
+                    f"Manual action required: {reason}",
+                )
+            old_resources = deepcopy(target.get("resources") or {})
+            old_reqs = dict(old_resources.get("requests") or {})
+            old_lims = dict(old_resources.get("limits") or {})
+            old_mem_limit = old_lims.get("memory", "unset")
+
             new_resources = {
                 "requests": {
-                    "cpu": rec_res.get("cpu_request", "100m"),
+                    "cpu": old_reqs.get("cpu") or rec_res.get("cpu_request", "100m"),
                     "memory": rec_res.get("memory_request", "256Mi"),
                 },
                 "limits": {
-                    "cpu": rec_res.get("cpu_limit", "300m"),
+                    "cpu": old_lims.get("cpu") or rec_res.get("cpu_limit", "300m"),
                     "memory": rec_res.get("memory_limit", "512Mi"),
                 },
             }
-            primary["resources"] = new_resources
+            target["resources"] = new_resources
             container_patch["resources"] = new_resources
             changes.append(
                 {
-                    "field": "spec.template.spec.containers[0].resources.limits.memory",
+                    "field": f"{field_prefix}.resources.limits.memory",
                     "before": old_mem_limit,
                     "after": new_resources["limits"]["memory"],
                     "reason": (
-                        "Increases memory limit above the previous OOMKilled threshold while staying within "
-                        "security policy bounds."
+                        "Increases memory limit strictly above the OOMKilled threshold while staying "
+                        "within security policy bounds."
                     ),
                 }
             )
-            env_list = list(primary.get("env") or [])
+            env_list = list(target.get("env") or [])
             for entry in env_list:
                 if entry.get("name") == "ALLOCATE_MEMORY_MB":
                     old_alloc = entry.get("value")
@@ -218,31 +352,38 @@ class ManifestAgent:
                     container_patch["env"] = [{"name": "ALLOCATE_MEMORY_MB", "value": "64"}]
                     changes.append(
                         {
-                            "field": "spec.template.spec.containers[0].env[ALLOCATE_MEMORY_MB]",
+                            "field": f"{field_prefix}.env[ALLOCATE_MEMORY_MB]",
                             "before": str(old_alloc),
                             "after": "64",
-                            "reason": "Tunes application memory allocation down to a safe baseline to avoid repeated OOM exits.",
+                            "reason": "Tunes demo ballast allocation down to a safe baseline.",
                         }
                     )
             if env_list:
-                primary["env"] = env_list
+                target["env"] = env_list
             summary = (
                 f"Increase memory limit from {old_mem_limit} to {new_resources['limits']['memory']} "
-                f"and tune allocation for '{incident['deployment_name']}'."
+                f"for '{dep_name}/{c_name}'."
             )
         else:
-            summary = f"Review resource configuration for '{incident['deployment_name']}'."
+            return (
+                [],
+                {},
+                (
+                    f"Manual action required: failure type '{failure_type}' on '{dep_name}/{c_name}' "
+                    f"is diagnosis-only; no automatic patch is supported."
+                ),
+            )
 
-        # Ensure baseline securityContext hardening on proposed container
-        sec = dict(primary.get("securityContext") or {})
+        # Only apply baseline securityContext hardening alongside a real remediation change
+        sec = dict(target.get("securityContext") or {})
         if sec.get("allowPrivilegeEscalation") is not False:
             sec["allowPrivilegeEscalation"] = False
             sec["privileged"] = False
-            primary["securityContext"] = sec
+            target["securityContext"] = sec
             container_patch["securityContext"] = {"allowPrivilegeEscalation": False, "privileged": False}
             changes.append(
                 {
-                    "field": "spec.template.spec.containers[0].securityContext",
+                    "field": f"{field_prefix}.securityContext",
                     "before": "default/unspecified",
                     "after": "allowPrivilegeEscalation: false, privileged: false",
                     "reason": "Enforces least-privilege container security posture.",

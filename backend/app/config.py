@@ -26,13 +26,11 @@ class Settings(BaseSettings):
     # Application metadata
     app_name: str = "Intelligent Kubernetes Operations Platform"
     app_env: str = "development"
-    debug: bool = False
     log_level: str = "INFO"
     cors_origins: str = "http://localhost:5173,http://localhost:3000,http://localhost:8080"
 
-    # Optional operator authentication token for approval/remediation endpoints
+    # Operator authentication token (required in production; protects all non-health endpoints)
     api_auth_token: str = ""
-    default_operator_name: str = "platform-operator"
 
     # Database (PostgreSQL recommended; SQLite supported for local tests)
     database_url: str = Field(
@@ -45,6 +43,7 @@ class Settings(BaseSettings):
     k8s_mode: str = "mock"
     kubeconfig_path: str = ""
     remediation_kubeconfig_path: str = ""
+    remediation_token_path: str = ""
 
     # Security / RBAC policy boundaries
     readonly_namespaces: str = "dev-team,test-team,default"
@@ -56,7 +55,7 @@ class Settings(BaseSettings):
     # AI / LLM provider: mock | bedrock | openai_compatible
     ai_provider: str = "mock"
     aws_region: str = "us-east-1"
-    bedrock_model_id: str = "anthropic.claude-3-5-sonnet-20240620-v1:0"
+    bedrock_model_id: str = "global.anthropic.claude-sonnet-4-6"
     llm_api_base_url: str = ""
     llm_api_key: str = ""
     llm_model: str = "gpt-4o-mini"

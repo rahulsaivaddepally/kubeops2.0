@@ -7,12 +7,13 @@ import {
   Cpu,
   FileCode2,
   History,
+  KeyRound,
   LayoutDashboard,
   Play,
   ShieldCheck,
   Stethoscope,
 } from "lucide-react";
-import { api } from "../services/api";
+import { api, clearApiToken, getApiToken, setApiToken } from "../services/api";
 
 const NAV_ITEMS = [
   { to: "/", label: "Overview", icon: LayoutDashboard, end: true },
@@ -29,18 +30,49 @@ export default function Layout({ children }) {
   const [sysInfo, setSysInfo] = useState(null);
   const [running, setRunning] = useState(false);
   const [bannerMsg, setBannerMsg] = useState("");
+  const [tokenInput, setTokenInput] = useState(() => getApiToken());
+  const [tokenSaved, setTokenSaved] = useState(() => Boolean(getApiToken()));
   const navigate = useNavigate();
 
+  const loadSystemInfo = () => {
+    api
+      .getSystemInfo()
+      .then((info) => {
+        setSysInfo(info);
+        setBannerMsg("");
+      })
+      .catch((err) => {
+        if (String(err.message).includes("X-API-Token")) {
+          setBannerMsg("API token required: enter X-API-Token in the top bar.");
+        }
+      });
+  };
+
   useEffect(() => {
-    api.getSystemInfo().then(setSysInfo).catch(() => {});
+    loadSystemInfo();
   }, []);
+
+  const handleSaveToken = () => {
+    setApiToken(tokenInput);
+    setTokenSaved(Boolean(tokenInput.trim()));
+    loadSystemInfo();
+  };
+
+  const handleClearToken = () => {
+    clearApiToken();
+    setTokenInput("");
+    setTokenSaved(false);
+    setSysInfo(null);
+  };
 
   const handleQuickDiagnose = async () => {
     setRunning(true);
     setBannerMsg("");
     try {
       const targetNs = sysInfo?.allowed_namespaces?.[0] || "dev-team";
-      await api.runDiagnosis(targetNs);
+      const created = await api.runDiagnosis(targetNs);
+      // Notify Diagnostics page immediately even if the user is already viewing it
+      window.dispatchEvent(new CustomEvent("k8sops:diagnosis-created", { detail: { reportId: created?.id } }));
       navigate("/diagnostics");
     } catch (err) {
       setBannerMsg(err.message);
@@ -96,12 +128,33 @@ export default function Layout({ children }) {
               Prometheus: {sysInfo?.prometheus?.available ? "Connected" : "Optional (Offline)"}
             </span>
           </div>
-          <button className="btn btn-primary" onClick={handleQuickDiagnose} disabled={running}>
-            <Play size={14} />
-            {running
-              ? "Running 6 Agents..."
-              : `Run Diagnosis (${sysInfo?.allowed_namespaces?.[0] || "dev-team"})`}
-          </button>
+          <div className="row-actions">
+            <div className="row-actions" style={{ gap: 6 }}>
+              <KeyRound size={14} style={{ color: tokenSaved ? "var(--success)" : "var(--text-muted)" }} />
+              <input
+                type="password"
+                value={tokenInput}
+                onChange={(e) => setTokenInput(e.target.value)}
+                placeholder="API Token (optional)"
+                aria-label="API Token"
+                style={{ width: 165, padding: "5px 9px", fontSize: 12 }}
+              />
+              <button className="btn" style={{ padding: "5px 10px", fontSize: 12 }} onClick={handleSaveToken}>
+                Set
+              </button>
+              {tokenSaved && (
+                <button className="btn" style={{ padding: "5px 10px", fontSize: 12 }} onClick={handleClearToken}>
+                  Clear
+                </button>
+              )}
+            </div>
+            <button className="btn btn-primary" onClick={handleQuickDiagnose} disabled={running}>
+              <Play size={14} />
+              {running
+                ? "Running 6 Agents..."
+                : `Run Diagnosis (${sysInfo?.allowed_namespaces?.[0] || "dev-team"})`}
+            </button>
+          </div>
         </header>
 
         <main className="page-content">

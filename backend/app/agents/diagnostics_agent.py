@@ -33,6 +33,7 @@ class DiagnosticsAgent:
         pod_logs = discovery.get("pod_logs", {})
 
         incidents: List[Dict[str, Any]] = []
+        incident_index: Dict[tuple[str, str, str], Dict[str, Any]] = {}
         llm_warnings: List[str] = []
 
         for pod in pods:
@@ -48,6 +49,18 @@ class DiagnosticsAgent:
             if not detected:
                 continue
 
+            # Deduplicate identical failures across multiple replicas of the same Deployment
+            dedup_key = (deployment_name, detected["container_name"], detected["failure_type"])
+            if dedup_key in incident_index:
+                existing = incident_index[dedup_key]
+                existing["affected_pods"].append(pod_name)
+                count = len(existing["affected_pods"])
+                affected_detail = f"Affected pods ({count}): {', '.join(existing['affected_pods'])}"
+                existing["evidence"] = [
+                    ev for ev in existing["evidence"] if ev.get("source") != "affected_pods"
+                ] + [{"source": "affected_pods", "detail": affected_detail}]
+                continue
+
             llm_result = self.llm.explain_incident(
                 failure_type=detected["failure_type"],
                 deployment_name=deployment_name,
@@ -58,21 +71,22 @@ class DiagnosticsAgent:
             if llm_result.get("warning"):
                 llm_warnings.append(llm_result["warning"])
 
-            incidents.append(
-                {
-                    "namespace": namespace,
-                    "deployment_name": deployment_name,
-                    "pod_name": pod_name,
-                    "container_name": detected["container_name"],
-                    "failure_type": detected["failure_type"],
-                    "severity": detected["severity"],
-                    "root_cause": detected["root_cause"],
-                    "ai_explanation": llm_result["explanation"],
-                    "ai_provider": llm_result["provider"],
-                    "evidence": detected["evidence"],
-                    "status": "open",
-                }
-            )
+            incident = {
+                "namespace": namespace,
+                "deployment_name": deployment_name,
+                "pod_name": pod_name,
+                "affected_pods": [pod_name],
+                "container_name": detected["container_name"],
+                "failure_type": detected["failure_type"],
+                "severity": detected["severity"],
+                "root_cause": detected["root_cause"],
+                "ai_explanation": llm_result["explanation"],
+                "ai_provider": llm_result["provider"],
+                "evidence": detected["evidence"],
+                "status": "open",
+            }
+            incident_index[dedup_key] = incident
+            incidents.append(incident)
 
         logger.info("[%s] Identified %d incident(s) in namespace '%s'", self.name, len(incidents), namespace)
         return {
@@ -102,12 +116,18 @@ class DiagnosticsAgent:
 
             evidence: List[Dict[str, Any]] = []
 
-            # 1. Check OOMKilled first (often appears under CrashLoopBackOff waiting state)
-            if (
+            # 1. Check OOMKilled first (often appears under CrashLoopBackOff waiting state).
+            # Require a CURRENT failure (container not ready) AND an explicit OOM reason;
+            # never flag healthy recovered pods or plain SIGKILL/exit-137 shutdowns as OOM.
+            is_currently_failing = (not container.get("ready")) or (
+                container.get("state") in ("waiting", "terminated")
+            )
+            has_oom_reason = (
                 last_reason == "OOMKilled"
-                or last_exit_code == 137
+                or reason == "OOMKilled"
                 or any(e.get("reason") == "OOMKilling" for e in warning_events)
-            ):
+            )
+            if is_currently_failing and has_oom_reason:
                 mem_limit = (container.get("resources", {}).get("limits", {}) or {}).get("memory", "not set")
                 evidence.append(
                     {"source": "container_status", "detail": f"last_terminated.reason={last_reason or 'OOMKilled'}, exit_code={last_exit_code}, restarts={restarts}"}
