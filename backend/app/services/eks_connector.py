@@ -70,12 +70,18 @@ def generate_eks_bearer_token(cluster_name: str, region: str) -> str:
     credentials = session.get_credentials()
     if credentials is None:
         raise NoCredentialsError()
-    # RefreshableCredentials provides get_frozen_credentials(); ReadOnlyCredentials is already frozen.
-    frozen = (
-        credentials.get_frozen_credentials()
-        if hasattr(credentials, "get_frozen_credentials")
-        else credentials
-    )
+    # botocore's RequestSigner calls `.get_frozen_credentials()` internally, so pass a
+    # Credentials object (never a ReadOnlyCredentials namedtuple).
+    if not hasattr(credentials, "get_frozen_credentials"):
+        from botocore.credentials import Credentials
+
+        signer_creds = Credentials(
+            access_key=credentials.access_key,
+            secret_key=credentials.secret_key,
+            token=credentials.token,
+        )
+    else:
+        signer_creds = credentials
 
     sts_client = session.client("sts", region_name=region)
     service_id = sts_client.meta.service_model.service_id
@@ -85,7 +91,7 @@ def generate_eks_bearer_token(cluster_name: str, region: str) -> str:
         region,
         "sts",
         "v4",
-        frozen,
+        signer_creds,
         session._session.get_component("event_emitter"),
     )
     params = {
