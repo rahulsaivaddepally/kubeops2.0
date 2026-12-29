@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: pgvector/pgvector:pg16
     container_name: k8sops-postgres
     environment:
       POSTGRES_DB: k8sops
@@ -42,8 +42,12 @@ services:
       REMEDIATION_ENABLED: ${REMEDIATION_ENABLED:-true}
       MAX_CPU_LIMIT_MILLICORES: ${MAX_CPU_LIMIT_MILLICORES:-2000}
       MAX_MEMORY_LIMIT_MI: ${MAX_MEMORY_LIMIT_MI:-2048}
+      MAX_REPLICAS: ${MAX_REPLICAS:-4}
+      APPROVED_REGISTRIES: ${APPROVED_REGISTRIES:-docker.io,registry-1.docker.io,ghcr.io,public.ecr.aws,k8s-ops,localhost}
+      VERIFICATION_TIMEOUT_SECONDS: ${VERIFICATION_TIMEOUT_SECONDS:-180}
       PROMETHEUS_URL: ${PROMETHEUS_URL:-}
       API_AUTH_TOKEN: ${API_AUTH_TOKEN:-}
+      API_AUTH_TOKENS: ${API_AUTH_TOKENS:-}
       AUTO_MONITOR_ENABLED: ${AUTO_MONITOR_ENABLED:-true}
       AUTO_MONITOR_INTERVAL_SECONDS: ${AUTO_MONITOR_INTERVAL_SECONDS:-30}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
