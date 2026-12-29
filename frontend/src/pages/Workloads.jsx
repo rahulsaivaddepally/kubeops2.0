@@ -12,10 +12,11 @@ export default function Workloads() {
   const [deployments, setDeployments] = useState([]);
   const [pods, setPods] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [autoRefresh, setAutoRefresh] = useState(true);
   const [error, setError] = useState("");
   const [logModal, setLogModal] = useState(null);
 
-  useEffect(() => {
+  const loadNamespaces = () => {
     api
       .getNamespaces()
       .then((res) => {
@@ -26,10 +27,17 @@ export default function Workloads() {
         }
       })
       .catch((err) => setError(err.message));
+  };
+
+  useEffect(() => {
+    loadNamespaces();
+    const onClusterChanged = () => loadNamespaces();
+    window.addEventListener("k8sops:cluster-changed", onClusterChanged);
+    return () => window.removeEventListener("k8sops:cluster-changed", onClusterChanged);
   }, []);
 
-  const loadWorkloads = async (ns) => {
-    setLoading(true);
+  const loadWorkloads = async (ns, silent = false) => {
+    if (!silent) setLoading(true);
     setError("");
     try {
       const [depRes, podRes] = await Promise.all([api.getDeployments(ns), api.getPods(ns)]);
@@ -38,13 +46,19 @@ export default function Workloads() {
     } catch (err) {
       setError(err.message);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
-    if (selectedNs) loadWorkloads(selectedNs);
+    if (selectedNs) loadWorkloads(selectedNs, false);
   }, [selectedNs]);
+
+  useEffect(() => {
+    if (!autoRefresh || !selectedNs) return undefined;
+    const timer = setInterval(() => loadWorkloads(selectedNs, true), 15000);
+    return () => clearInterval(timer);
+  }, [autoRefresh, selectedNs]);
 
   const openLogs = async (podName) => {
     setLogModal({ podName, loading: true, text: "" });
@@ -64,6 +78,9 @@ export default function Workloads() {
           <p>Inspect namespaces, deployments, pod health, container statuses, and live logs.</p>
         </div>
         <div className="row-actions">
+          <button className="btn" onClick={() => setAutoRefresh((v) => !v)}>
+            Auto-Refresh: {autoRefresh ? "ON (15s)" : "OFF"}
+          </button>
           <label htmlFor="ns-select" style={{ fontSize: 13, color: "var(--text-secondary)" }}>
             Namespace:
           </label>

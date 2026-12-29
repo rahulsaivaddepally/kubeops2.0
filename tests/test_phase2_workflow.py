@@ -127,6 +127,7 @@ def test_diagnose_nonexistent_target_deployment_returns_404(tmp_path):
     os.environ["AI_PROVIDER"] = "mock"
     os.environ["ALLOWED_NAMESPACES"] = "dev-team"
     os.environ["READONLY_NAMESPACES"] = "dev-team,test-team,default"
+    os.environ["AUTO_MONITOR_ENABLED"] = "false"
 
     from app.config import get_settings
     from app.api.deps import get_orchestrator

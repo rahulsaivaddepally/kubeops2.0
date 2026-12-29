@@ -17,7 +17,7 @@ export default function Diagnostics() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
-  useEffect(() => {
+  const loadNamespaces = () => {
     api
       .getNamespaces()
       .then((res) => {
@@ -29,6 +29,16 @@ export default function Diagnostics() {
         }
       })
       .catch(() => {});
+  };
+
+  useEffect(() => {
+    loadNamespaces();
+    const onClusterChanged = () => {
+      loadNamespaces();
+      loadReports();
+    };
+    window.addEventListener("k8sops:cluster-changed", onClusterChanged);
+    return () => window.removeEventListener("k8sops:cluster-changed", onClusterChanged);
   }, []);
 
   const loadReports = async (pickId = null) => {

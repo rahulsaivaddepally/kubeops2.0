@@ -68,6 +68,11 @@ class Settings(BaseSettings):
     # Remediation / verification tuning
     verification_timeout_seconds: int = 15
 
+    # Continuous background pod monitoring (never crashes the app on cluster errors)
+    auto_monitor_enabled: bool = True
+    auto_monitor_interval_seconds: int = 30
+    alert_webhook_url: str = ""
+
     @property
     def cors_origin_list(self) -> List[str]:
         return _split_csv(self.cors_origins)

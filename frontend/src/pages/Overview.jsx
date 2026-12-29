@@ -23,11 +23,12 @@ const PIE_COLORS = ["#22c55e", "#ef4444"];
 export default function Overview() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [autoRefresh, setAutoRefresh] = useState(true);
   const [error, setError] = useState("");
   const [resetMsg, setResetMsg] = useState("");
 
-  const load = async () => {
-    setLoading(true);
+  const load = async (silent = false) => {
+    if (!silent) setLoading(true);
     setError("");
     try {
       const overview = await api.getClusterOverview();
@@ -35,13 +36,22 @@ export default function Overview() {
     } catch (err) {
       setError(err.message);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
-    load();
+    load(false);
+    const onClusterChanged = () => load(false);
+    window.addEventListener("k8sops:cluster-changed", onClusterChanged);
+    return () => window.removeEventListener("k8sops:cluster-changed", onClusterChanged);
   }, []);
+
+  useEffect(() => {
+    if (!autoRefresh) return undefined;
+    const timer = setInterval(() => load(true), 15000);
+    return () => clearInterval(timer);
+  }, [autoRefresh]);
 
   const handleResetDemo = async () => {
     try {
@@ -77,12 +87,15 @@ export default function Overview() {
           <p>Live summary of namespaces, workloads, pod health, and recent AI diagnostics.</p>
         </div>
         <div className="row-actions">
+          <button className="btn" onClick={() => setAutoRefresh((v) => !v)}>
+            Auto-Refresh: {autoRefresh ? "ON (15s)" : "OFF"}
+          </button>
           {data.is_mock && (
             <button className="btn" onClick={handleResetDemo}>
               <RotateCcw size={14} /> Reset Demo Failures
             </button>
           )}
-          <button className="btn" onClick={load}>
+          <button className="btn" onClick={() => load(false)}>
             <RefreshCw size={14} /> Refresh
           </button>
         </div>

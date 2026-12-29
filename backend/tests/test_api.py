@@ -22,6 +22,7 @@ def api_client(tmp_path):
     os.environ["READONLY_NAMESPACES"] = "dev-team,test-team,default"
     os.environ["API_AUTH_TOKEN"] = ""
     os.environ["APP_ENV"] = "test"
+    os.environ["AUTO_MONITOR_ENABLED"] = "false"
 
     from app.config import get_settings
     get_settings.cache_clear()

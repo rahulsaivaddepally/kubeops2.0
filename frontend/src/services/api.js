@@ -118,4 +118,25 @@ export const api = {
     const qs = params.toString();
     return request(`/api/history/audit-logs${qs ? `?${qs}` : ""}`);
   },
+
+  // Continuous pod monitoring
+  getMonitorStatus: () => request("/api/monitor/status"),
+  triggerMonitorScan: () => request("/api/monitor/scan-now", { method: "POST" }),
+  pauseMonitor: () => request("/api/monitor/pause", { method: "POST" }),
+  resumeMonitor: () => request("/api/monitor/resume", { method: "POST" }),
+
+  // AWS Region + EKS cluster selection
+  getAwsRegions: () => request("/api/clusters/regions"),
+  listEksClusters: (region) => request(`/api/clusters/eks?region=${encodeURIComponent(region)}`),
+  getActiveCluster: () => request("/api/clusters/active"),
+  connectEksCluster: (region, clusterName, readonlyNamespaces = null) =>
+    request("/api/clusters/connect", {
+      method: "POST",
+      body: JSON.stringify({
+        region,
+        cluster_name: clusterName,
+        readonly_namespaces: readonlyNamespaces && readonlyNamespaces.length > 0 ? readonlyNamespaces : null,
+      }),
+    }),
+  disconnectCluster: () => request("/api/clusters/disconnect", { method: "POST" }),
 };

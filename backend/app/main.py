@@ -10,11 +10,13 @@ from fastapi.responses import JSONResponse
 from app.api import (
     routes_approvals,
     routes_cluster,
+    routes_eks,
     routes_health,
     routes_history,
+    routes_monitor,
     routes_workflows,
 )
-from app.api.deps import verify_operator_token
+from app.api.deps import get_auto_monitor, verify_operator_token
 from app.config import Settings, get_settings
 from app.database.session import init_db
 from app.logging_config import configure_logging
@@ -46,7 +48,10 @@ async def lifespan(_app: FastAPI):
         current_settings.allowed_namespace_list,
     )
     init_db()
+    monitor = get_auto_monitor()
+    await monitor.start_background_loop()
     yield
+    await monitor.stop_background_loop()
     logger.info("Shutting down %s", current_settings.app_name)
 
 
@@ -82,6 +87,8 @@ async def global_exception_handler(request: Request, exc: Exception):
 _auth_dep = [Depends(verify_operator_token)]
 app.include_router(routes_health.router)
 app.include_router(routes_cluster.router, dependencies=_auth_dep)
+app.include_router(routes_eks.router, dependencies=_auth_dep)
+app.include_router(routes_monitor.router, dependencies=_auth_dep)
 app.include_router(routes_workflows.router, dependencies=_auth_dep)
 app.include_router(routes_approvals.router, dependencies=_auth_dep)
 app.include_router(routes_history.router, dependencies=_auth_dep)

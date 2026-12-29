@@ -22,6 +22,7 @@ def _make_auth_client(tmp_path, monkeypatch, token="s3cr3t-operator-token", app_
     monkeypatch.setenv("API_AUTH_TOKEN", token)
     monkeypatch.setenv("ALLOWED_NAMESPACES", "dev-team")
     monkeypatch.setenv("READONLY_NAMESPACES", "dev-team,test-team,default")
+    monkeypatch.setenv("AUTO_MONITOR_ENABLED", "false")
 
     from app.api.deps import get_orchestrator
     from app.database import session as db_session_module
