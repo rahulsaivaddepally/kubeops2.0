@@ -493,14 +493,35 @@ class _MockClusterState:
             patched_manifest.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
         )
         primary = containers[0] if containers else {}
-        image = primary.get("image", "unknown")
+        image = str(primary.get("image", "unknown"))
         resources = primary.get("resources", {})
+        image_invalid = any(
+            marker in image.lower()
+            for marker in ("does-not-exist", "nonexistent", "invalid-image", "broken-tag", "bad-tag")
+        )
         now = _utc_iso()
 
         new_pods = []
         for pod in self.pods.get(namespace, []):
             if pod.get("deployment") == name:
                 updated = deepcopy(pod)
+                if image_invalid:
+                    # Honest mock mode: patching with a nonexistent image MUST stay failing
+                    updated["phase"] = "Pending"
+                    updated["ready"] = False
+                    updated["restarts"] = 0
+                    for c in updated["containers"]:
+                        c["ready"] = False
+                        c["state"] = "waiting"
+                        c["reason"] = "ImagePullBackOff"
+                        c["message"] = f"Back-off pulling image '{image}' (simulated pull failure)"
+                        c["image"] = image
+                        c["resources"] = resources
+                    self.logs[(namespace, updated["name"])] = (
+                        f"No container logs available: failed to pull image '{image}' (simulated)."
+                    )
+                    new_pods.append(updated)
+                    continue
                 updated["phase"] = "Running"
                 updated["ready"] = True
                 updated["node"] = updated.get("node") or "ip-10-0-1-21.ec2.internal"
@@ -509,14 +530,14 @@ class _MockClusterState:
                     c["ready"] = True
                     c["state"] = "running"
                     c["reason"] = "Running"
-                    c["message"] = "Container recovered after approved remediation."
+                    c["message"] = "Container recovered after approved remediation (simulated)."
                     c["restart_count"] = 0
                     c["image"] = image
                     c["resources"] = resources
                     c["last_terminated"] = None
                 self.logs[(namespace, updated["name"])] = (
                     f"INFO: Starting '{name}' with image {image}\n"
-                    f"INFO: Configuration verified healthy.\n"
+                    f"INFO: Configuration verified healthy (simulated).\n"
                     f"INFO: GET /health 200 OK\n"
                 )
                 new_pods.append(updated)
@@ -525,9 +546,13 @@ class _MockClusterState:
         self.pods[namespace] = new_pods
         self.events.setdefault(namespace, []).append(
             {
-                "type": "Normal",
-                "reason": "DeploymentUpdated",
-                "message": f"Deployment '{name}' patched and rolled out successfully.",
+                "type": "Warning" if image_invalid else "Normal",
+                "reason": "Failed" if image_invalid else "DeploymentUpdated",
+                "message": (
+                    f"Failed to pull image '{image}': manifest unknown (simulated)."
+                    if image_invalid
+                    else f"Deployment '{name}' patched and rolled out successfully (simulated)."
+                ),
                 "involved_object": name,
                 "count": 1,
                 "timestamp": now,

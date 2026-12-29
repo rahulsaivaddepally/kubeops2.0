@@ -217,7 +217,33 @@ class OperationsWorkflowOrchestrator:
             "errors": [],
         }
 
-        final_state = self.analysis_graph.invoke(initial_state)
+        try:
+            final_state = self.analysis_graph.invoke(initial_state)
+        except (LookupError, PermissionError):
+            raise
+        except Exception as exc:
+            from app.security.sanitizer import redact_text
+
+            safe_err = redact_text(str(exc))
+            report = DiagnosticReport(
+                thread_id=thread_id,
+                namespace=namespace,
+                target_deployment=target_deployment,
+                requested_by=requested_by,
+                status="api_unavailable",
+                data_source=self.cluster_client.data_source,
+                ai_provider=self.llm.provider,
+                summary=f"Degraded state: Kubernetes API call failed during diagnosis — {safe_err}",
+                prometheus_available=False,
+                state_snapshot={"status": "api_unavailable", "api_available": False, "error": safe_err},
+            )
+            db.add(report)
+            db.commit()
+            db.refresh(report)
+            record_audit_event(
+                db, requested_by, "diagnosis_api_error", "Namespace", namespace, namespace, "error", {"error": safe_err}
+            )
+            return report
         discovery = final_state.get("discovery", {})
         diagnostics = final_state.get("diagnostics", {})
         capacity = final_state.get("capacity", {})
@@ -324,6 +350,7 @@ class OperationsWorkflowOrchestrator:
         recommendation_id: int,
         operator_name: str,
         comment: str = "",
+        async_verify: bool = False,
     ) -> Dict[str, Any]:
         """Atomically claim approval, execute controlled remediation, and verify recovery."""
         rec = db.query(Recommendation).filter(Recommendation.id == recommendation_id).first()
@@ -395,34 +422,71 @@ class OperationsWorkflowOrchestrator:
                     "remediation_results": accumulated_rems,
                 }
             )
-            # Verify only the newly remediated target
-            verification_data = self.verification_agent.run(
+            if async_verify:
+                import threading
+                from app.database import session as db_session_mod
+
+                prior_state["verification_state"] = "verifying"
+                if report:
+                    report.status = "verifying"
+                    report.summary = (
+                        f"Patch applied to '{rec.namespace}/{rem_result['name']}'. "
+                        f"Verification polling in background (up to {int(self.verification_agent.timeout_seconds)}s)..."
+                    )
+                    prior_state["status"] = "verifying"
+                    prior_state["final_report"] = report.summary
+                    report.state_snapshot = prior_state
+                db.commit()
+
+                def _bg_verify() -> None:
+                    bg_db = db_session_mod.SessionLocal()
+                    try:
+                        self._run_and_persist_verification(
+                            db=bg_db,
+                            report_id=rec.report_id,
+                            recommendation_id=rec.id,
+                            incident_id=rec.incident_id,
+                            namespace=rec.namespace,
+                            deployment_name=rem_result["name"],
+                        )
+                    finally:
+                        bg_db.close()
+
+                threading.Thread(target=_bg_verify, daemon=True, name=f"verify-rec-{rec.id}").start()
+                return {
+                    "recommendation_id": rec.id,
+                    "approval_id": approval.id,
+                    "remediation": rem_result,
+                    "verification": [],
+                    "verification_state": "verifying",
+                    "report_id": rec.report_id,
+                    "report_status": "verifying",
+                    "final_report": report.summary if report else "Verification started in background.",
+                }
+
+            # Synchronous verification (default for API tests & CLI scripts)
+            if report:
+                report.state_snapshot = prior_state
+                db.flush()
+            saved_verifications = self._run_and_persist_verification(
+                db=db,
+                report_id=rec.report_id,
+                recommendation_id=rec.id,
+                incident_id=rec.incident_id,
                 namespace=rec.namespace,
-                deployment_names=[rem_result["name"]],
+                deployment_name=rem_result["name"],
             )
-            prior_state["verification"] = verification_data
-
-            for v in verification_data.get("verifications", []):
-                v_row = VerificationRecord(
-                    report_id=rec.report_id,
-                    namespace=v["namespace"],
-                    deployment_name=v["deployment_name"],
-                    deployment_ready=v["deployment_ready"],
-                    ready_replicas=v["ready_replicas"],
-                    desired_replicas=v["desired_replicas"],
-                    pods_status=v["pods_status"],
-                    restart_counts=v["restart_counts"],
-                    health_check_status=str(v["health_check_status"])[:255],
-                    resolved=v["resolved"],
-                    recovery_report=v["recovery_report"],
-                )
-                db.add(v_row)
-                saved_verifications.append(v)
-
-                if v["resolved"] and rec.incident_id:
-                    inc = db.query(DetectedIncident).filter(DetectedIncident.id == rec.incident_id).first()
-                    if inc:
-                        inc.status = "resolved"
+            db.refresh(report) if report else None
+            return {
+                "recommendation_id": rec.id,
+                "approval_id": approval.id,
+                "remediation": rem_result,
+                "verification": saved_verifications,
+                "verification_state": "completed",
+                "report_id": rec.report_id,
+                "report_status": report.status if report else "unknown",
+                "final_report": report.summary if report else "",
+            }
         else:
             # Remediation failed or was denied: allow a retry that requires a NEW explicit approval.
             rec.approval_status = "pending"
@@ -455,6 +519,57 @@ class OperationsWorkflowOrchestrator:
             "report_status": report.status if report else "unknown",
             "final_report": report.summary if report else "",
         }
+
+    def _run_and_persist_verification(
+        self,
+        db: Session,
+        report_id: int,
+        recommendation_id: int,
+        incident_id: Optional[int],
+        namespace: str,
+        deployment_name: str,
+    ) -> List[Dict[str, Any]]:
+        """Execute VerificationAgent (up to 180s) and persist results + derived report status."""
+        verification_data = self.verification_agent.run(
+            namespace=namespace,
+            deployment_names=[deployment_name],
+        )
+        saved_verifications: List[Dict[str, Any]] = []
+        for v in verification_data.get("verifications", []):
+            v_row = VerificationRecord(
+                report_id=report_id,
+                namespace=v["namespace"],
+                deployment_name=v["deployment_name"],
+                deployment_ready=v["deployment_ready"],
+                ready_replicas=v["ready_replicas"],
+                desired_replicas=v["desired_replicas"],
+                pods_status=v["pods_status"],
+                restart_counts=v["restart_counts"],
+                health_check_status=str(v["health_check_status"])[:255],
+                resolved=v["resolved"],
+                recovery_report=v["recovery_report"],
+            )
+            db.add(v_row)
+            saved_verifications.append(v)
+            if v["resolved"] and incident_id:
+                inc = db.query(DetectedIncident).filter(DetectedIncident.id == incident_id).first()
+                if inc:
+                    inc.status = "resolved"
+
+        db.flush()
+        report = db.query(DiagnosticReport).filter(DiagnosticReport.id == report_id).first()
+        if report:
+            prior_state = dict(report.state_snapshot or {})
+            prior_state["verification"] = verification_data
+            prior_state["verification_state"] = "completed"
+            derived_status, derived_summary = self._derive_report_status_and_summary(db, report)
+            report.status = derived_status
+            report.summary = derived_summary
+            prior_state["status"] = derived_status
+            prior_state["final_report"] = derived_summary
+            report.state_snapshot = prior_state
+        db.commit()
+        return saved_verifications
 
     def reject_recommendation(
         self,

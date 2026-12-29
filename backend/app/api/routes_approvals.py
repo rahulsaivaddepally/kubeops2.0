@@ -1,6 +1,6 @@
 """Human-in-the-loop approval and controlled remediation endpoints."""
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session, joinedload
 
 from app.api.deps import get_orchestrator, verify_operator_token
@@ -89,6 +89,7 @@ def propose_image_override(
 def approve_recommendation(
     recommendation_id: int,
     payload: ApprovalDecisionRequest,
+    async_verify: bool = Query(default=False, description="Run 180s verification polling in the background"),
     orchestrator: OperationsWorkflowOrchestrator = Depends(get_orchestrator),
     db: Session = Depends(get_db),
 ):
@@ -98,6 +99,7 @@ def approve_recommendation(
             recommendation_id=recommendation_id,
             operator_name=payload.operator_name,
             comment=payload.comment,
+            async_verify=async_verify,
         )
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))

@@ -66,7 +66,7 @@ class Settings(BaseSettings):
     prometheus_timeout_seconds: int = 5
 
     # Remediation / verification tuning
-    verification_timeout_seconds: int = 15
+    verification_timeout_seconds: int = 180
 
     # Continuous background pod monitoring (never crashes the app on cluster errors)
     auto_monitor_enabled: bool = True

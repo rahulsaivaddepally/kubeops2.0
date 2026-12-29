@@ -11,6 +11,7 @@ from app.database.schemas import RBACCheckRequest
 from app.database.session import get_db
 from app.kubernetes.cluster_client import reset_mock_cluster
 from app.orchestrator.workflow import OperationsWorkflowOrchestrator
+from app.security.sanitizer import redact_text
 from app.services.audit_service import record_audit_event
 
 router = APIRouter(prefix="/api/cluster", tags=["cluster"])
@@ -22,7 +23,13 @@ def cluster_overview(
     db: Session = Depends(get_db),
 ):
     client = orchestrator.cluster_client
-    namespaces = client.list_namespaces()
+    api_errors = []
+    try:
+        namespaces = client.list_namespaces()
+    except Exception as exc:
+        safe_err = redact_text(str(exc))
+        namespaces = []
+        api_errors.append(safe_err)
 
     total_deployments = 0
     total_pods = 0
@@ -30,6 +37,7 @@ def cluster_overview(
     failed_pods = 0
     pending_pods = 0
     restarting_pods = 0
+    namespace_errors = 0
     namespace_summaries = []
 
     for ns in namespaces:
@@ -37,7 +45,9 @@ def cluster_overview(
             deps = client.list_deployments(ns)
             pods = client.list_pods(ns)
         except Exception as exc:
-            # Skip inaccessible or not-yet-created namespaces cleanly instead of failing the overview.
+            namespace_errors += 1
+            safe_err = redact_text(str(exc))
+            api_errors.append(f"{ns}: {safe_err}")
             namespace_summaries.append(
                 {
                     "namespace": ns,
@@ -46,7 +56,7 @@ def cluster_overview(
                     "running_pods": 0,
                     "failed_pods": 0,
                     "can_remediate": orchestrator.rbac.can_remediate(ns).allowed,
-                    "error": str(exc),
+                    "error": safe_err,
                 }
             )
             continue
@@ -78,7 +88,19 @@ def cluster_overview(
             }
         )
 
-    health = "healthy" if failed_pods == 0 else ("degraded" if running_pods > 0 else "critical")
+    api_available = len(api_errors) == 0
+    if not namespaces and api_errors:
+        health = "unknown"
+    elif namespace_errors > 0 and namespace_errors >= len(namespaces):
+        health = "unknown"
+    elif namespace_errors > 0:
+        health = "degraded"
+    elif failed_pods == 0:
+        health = "healthy"
+    elif running_pods > 0:
+        health = "degraded"
+    else:
+        health = "critical"
 
     recent_incidents = (
         db.query(DetectedIncident).order_by(DetectedIncident.detected_at.desc()).limit(6).all()
@@ -90,6 +112,8 @@ def cluster_overview(
 
     return {
         "cluster_health": health,
+        "api_available": api_available,
+        "api_errors": api_errors,
         "data_source": client.data_source,
         "is_mock": client.is_mock,
         "totals": {

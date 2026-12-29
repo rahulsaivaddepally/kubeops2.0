@@ -43,12 +43,15 @@ export default function ApprovalCenter() {
     setError("");
     try {
       if (decision === "approve") {
-        const res = await api.approveRecommendation(recId, operatorName, itemComment);
+        const res = await api.approveRecommendation(recId, operatorName, itemComment, true);
         const remStatus = res.remediation?.status;
         if (remStatus === "succeeded") {
+          const isVerifying = res.verification_state === "verifying";
           setFeedback({
             type: "success",
-            text: `Approved recommendation #${recId}. Remediation succeeded. ${res.final_report}`,
+            text: isVerifying
+              ? `Approved recommendation #${recId}. Patch applied — verification is polling in the background (up to 180s). Check Recovery Verification for live progress.`
+              : `Approved recommendation #${recId}. Remediation succeeded. ${res.final_report}`,
           });
         } else {
           setFeedback({

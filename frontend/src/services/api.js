@@ -88,10 +88,11 @@ export const api = {
   listWorkflows: () => request("/api/workflows"),
   getWorkflowDetail: (reportId) => request(`/api/workflows/${reportId}`),
   getWorkflowYaml: (reportId) => request(`/api/workflows/${reportId}/yaml`),
+  getWorkflowVerification: (reportId) => request(`/api/workflows/${reportId}/verification`),
 
   getApprovals: () => request("/api/approvals"),
-  approveRecommendation: (id, operatorName, comment = "") =>
-    request(`/api/approvals/${id}/approve`, {
+  approveRecommendation: (id, operatorName, comment = "", asyncVerify = false) =>
+    request(`/api/approvals/${id}/approve${asyncVerify ? "?async_verify=true" : ""}`, {
       method: "POST",
       body: JSON.stringify({ operator_name: operatorName, comment }),
     }),

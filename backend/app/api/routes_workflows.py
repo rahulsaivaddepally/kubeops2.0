@@ -85,6 +85,41 @@ def get_workflow_yaml_recommendations(report_id: int, db: Session = Depends(get_
     }
 
 
+@router.get("/{report_id}/verification")
+def get_workflow_verification(report_id: int, db: Session = Depends(get_db)):
+    """Poll verification progress/results for a diagnostic report."""
+    report = (
+        db.query(DiagnosticReport)
+        .options(joinedload(DiagnosticReport.verifications))
+        .filter(DiagnosticReport.id == report_id)
+        .first()
+    )
+    if not report:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Report #{report_id} not found.")
+    state = report.state_snapshot or {}
+    return {
+        "report_id": report.id,
+        "report_status": report.status,
+        "verification_state": state.get("verification_state", "verifying" if report.status == "verifying" else "completed"),
+        "summary": report.summary,
+        "verifications": [
+            {
+                "id": v.id,
+                "namespace": v.namespace,
+                "deployment_name": v.deployment_name,
+                "deployment_ready": v.deployment_ready,
+                "ready_replicas": v.ready_replicas,
+                "desired_replicas": v.desired_replicas,
+                "health_check_status": v.health_check_status,
+                "resolved": v.resolved,
+                "recovery_report": v.recovery_report,
+                "verified_at": v.verified_at.isoformat(),
+            }
+            for v in report.verifications
+        ],
+    }
+
+
 def _load_report_detail(db: Session, report_id: int) -> DiagnosticReport:
     report = (
         db.query(DiagnosticReport)

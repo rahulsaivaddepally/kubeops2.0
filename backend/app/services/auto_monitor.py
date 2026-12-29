@@ -59,6 +59,8 @@ class AutoMonitorService:
         self._consecutive_errors = 0
         self._last_scan_at: Optional[str] = None
         self._last_error: str = ""
+        self._cluster_health: str = "unknown"
+        self._api_available: bool = True
         self._active_signatures: Set[Signature] = set()
         self._latest_namespaces: Dict[str, Dict[str, Any]] = {}
         self._task: Optional[asyncio.Task] = None
@@ -89,6 +91,8 @@ class AutoMonitorService:
                 "consecutive_errors": self._consecutive_errors,
                 "last_scan_at": self._last_scan_at,
                 "last_error": self._last_error,
+                "cluster_health": self._cluster_health,
+                "api_available": self._api_available,
                 "active_signatures": [
                     {
                         "namespace": ns,
@@ -181,9 +185,13 @@ class AutoMonitorService:
                 self._error_count += len(errors)
                 self._consecutive_errors += 1
                 self._last_error = " | ".join(errors)[:500]
+                self._api_available = False
+                self._cluster_health = "unknown" if scanned == 0 else "degraded"
             else:
                 self._consecutive_errors = 0
                 self._last_error = ""
+                self._api_available = True
+                self._cluster_health = "healthy" if len(seen_signatures_this_scan) == 0 else "degraded"
 
         return {
             "skipped": False,
@@ -191,6 +199,8 @@ class AutoMonitorService:
             "new_reports": new_reports,
             "errors": len(errors),
             "error_details": errors,
+            "cluster_health": self._cluster_health,
+            "api_available": self._api_available,
             "active_incident_count": len(seen_signatures_this_scan),
         }
 

@@ -36,7 +36,7 @@ class VerificationAgent:
         self.timeout_seconds = (
             float(timeout_seconds)
             if timeout_seconds is not None
-            else float(getattr(settings, "verification_timeout_seconds", 15))
+            else float(getattr(settings, "verification_timeout_seconds", 180))
         )
         self.poll_interval_seconds = max(0.01, float(poll_interval_seconds))
 
@@ -112,26 +112,36 @@ class VerificationAgent:
             restart_counts = {p["name"]: int(p.get("restarts", 0)) for p in dep_pods}
 
             health_status = "no_service_configured"
+            endpoint_healthy = True
             if svc:
                 port = (svc.get("ports") or [5000])[0]
                 health_status = str(
                     self.client.check_service_health(namespace, dep_name, port=port, path="/health")
                 )[:255]
+                endpoint_healthy = health_status.lower().startswith("healthy")
 
+            is_simulated = bool(getattr(self.client, "is_mock", False))
+            resolved = bool(resolved and endpoint_healthy)
             if not resolved:
                 all_resolved = False
 
+            sim_tag = " [SIMULATED - mock mode]" if is_simulated else ""
             if resolved:
                 report = (
-                    f"RECOVERY CONFIRMED: Deployment '{namespace}/{dep_name}' is healthy "
+                    f"RECOVERY CONFIRMED{sim_tag}: Deployment '{namespace}/{dep_name}' is healthy "
                     f"({ready_replicas}/{desired} replicas ready). All active pods are Running and Ready; "
                     f"health check status: {health_status}."
                 )
             else:
+                reason_bits = []
+                if not deployment_ready or ready_replicas < desired:
+                    reason_bits.append(f"rollout not ready ({ready_replicas}/{desired})")
+                if svc and not endpoint_healthy:
+                    reason_bits.append(f"health endpoint check failed ({health_status})")
+                detail = "; ".join(reason_bits) or "pods not ready"
                 report = (
-                    f"RECOVERY INCOMPLETE: Deployment '{namespace}/{dep_name}' has "
-                    f"{ready_replicas}/{desired} replicas ready after polling up to "
-                    f"{int(self.timeout_seconds)}s. Review pod statuses and logs for follow-up."
+                    f"RECOVERY INCOMPLETE{sim_tag}: Deployment '{namespace}/{dep_name}' failed verification "
+                    f"({detail}) after polling up to {int(self.timeout_seconds)}s. Review pod statuses and logs."
                 )
 
             results.append(
@@ -144,6 +154,8 @@ class VerificationAgent:
                     "pods_status": pods_status,
                     "restart_counts": restart_counts,
                     "health_check_status": health_status,
+                    "endpoint_healthy": endpoint_healthy,
+                    "simulated": is_simulated,
                     "resolved": resolved,
                     "recovery_report": report,
                 }
