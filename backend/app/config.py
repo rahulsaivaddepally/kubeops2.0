@@ -29,8 +29,10 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     cors_origins: str = "http://localhost:5173,http://localhost:3000,http://localhost:8080"
 
-    # Operator authentication token (required in production; protects all non-health endpoints)
+    # Operator authentication token(s) (required in production; protects all non-health endpoints)
     api_auth_token: str = ""
+    # Optional per-operator token map: "token1:alice,token2:bob" (derives approver identity from token)
+    api_auth_tokens: str = ""
 
     # Database (PostgreSQL recommended; SQLite supported for local tests)
     database_url: str = Field(
@@ -51,6 +53,9 @@ class Settings(BaseSettings):
     remediation_enabled: bool = True
     max_cpu_limit_millicores: int = 2000
     max_memory_limit_mi: int = 2048
+    max_replicas: int = 4
+    approved_registries: str = "docker.io,registry-1.docker.io,ghcr.io,public.ecr.aws,k8s-ops,localhost"
+    gitops_mode: bool = False
 
     # AI / LLM provider: mock | bedrock | openai_compatible
     ai_provider: str = "mock"
@@ -84,6 +89,21 @@ class Settings(BaseSettings):
     @property
     def allowed_namespace_list(self) -> List[str]:
         return _split_csv(self.allowed_namespaces)
+
+    @property
+    def approved_registry_list(self) -> List[str]:
+        return [r.lower() for r in _split_csv(self.approved_registries)]
+
+    @property
+    def token_identity_map(self) -> dict[str, str]:
+        mapping: dict[str, str] = {}
+        for entry in _split_csv(self.api_auth_tokens):
+            if ":" in entry:
+                tok, ident = entry.split(":", 1)
+                tok, ident = tok.strip(), ident.strip()
+                if tok and ident:
+                    mapping[tok] = ident
+        return mapping
 
 
 @lru_cache

@@ -238,6 +238,11 @@ class _MockClusterState:
             },
         }
 
+        for dep_val in self.deployments.values():
+            dep_val.setdefault("metadata", {}).setdefault("annotations", {}).setdefault(
+                "deployment.kubernetes.io/revision", "1"
+            )
+
         self.pods: Dict[str, List[Dict[str, Any]]] = {
             "dev-team": [
                 {
@@ -979,8 +984,13 @@ class KubernetesClusterClient:
         except Exception as exc:
             return {"available": False, "source": "none", "reason": f"Metrics Server unavailable: {exc}", "pods": {}}
 
-    def patch_deployment(self, namespace: str, name: str, patch_body: Dict[str, Any]) -> Dict[str, Any]:
-        """Apply a controlled patch to a Deployment after strict RBAC verification."""
+    def dry_run_patch_deployment(
+        self,
+        namespace: str,
+        name: str,
+        patch_body: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Run a server-side dry run (`dry_run='All'`) without mutating cluster state."""
         decision = self.rbac.can_remediate(namespace=namespace, resource_kind="Deployment", verb="patch")
         if not decision.allowed:
             raise PermissionError(decision.reason)
@@ -989,12 +999,84 @@ class KubernetesClusterClient:
             current = _MOCK_STATE.deployments.get((namespace, name))
             if not current:
                 raise KeyError(f"Deployment '{namespace}/{name}' not found.")
-            patched = _deep_merge(current, patch_body)
-            _MOCK_STATE.mark_deployment_remediated(namespace, name, patched)
-            return {"status": "patched", "namespace": namespace, "name": name, "data_source": "mock"}
+            annotations = (current.get("metadata") or {}).get("annotations") or {}
+            return {
+                "status": "dry_run_ok",
+                "namespace": namespace,
+                "name": name,
+                "revision": str(annotations.get("deployment.kubernetes.io/revision", "1")),
+                "dry_run": "All",
+                "data_source": "mock",
+            }
 
-        self._remediation_apps_api.patch_namespaced_deployment(name=name, namespace=namespace, body=patch_body)
-        return {"status": "patched", "namespace": namespace, "name": name, "data_source": "kubernetes"}
+        resp = self._remediation_apps_api.patch_namespaced_deployment(
+            name=name, namespace=namespace, body=patch_body, dry_run="All"
+        )
+        annotations = (getattr(resp, "metadata", None) and resp.metadata.annotations) or {}
+        return {
+            "status": "dry_run_ok",
+            "namespace": namespace,
+            "name": name,
+            "revision": str(annotations.get("deployment.kubernetes.io/revision", "")),
+            "dry_run": "All",
+            "data_source": "kubernetes",
+        }
+
+    def patch_deployment(
+        self,
+        namespace: str,
+        name: str,
+        patch_body: Dict[str, Any],
+        dry_run: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Apply a controlled patch (or server-side dry_run='All') to a Deployment."""
+        decision = self.rbac.can_remediate(namespace=namespace, resource_kind="Deployment", verb="patch")
+        if not decision.allowed:
+            raise PermissionError(decision.reason)
+
+        if self.is_mock:
+            current = _MOCK_STATE.deployments.get((namespace, name))
+            if not current:
+                raise KeyError(f"Deployment '{namespace}/{name}' not found.")
+            annotations = (current.get("metadata") or {}).get("annotations") or {}
+            rev = str(annotations.get("deployment.kubernetes.io/revision", "1"))
+            if dry_run == "All":
+                return {
+                    "status": "dry_run_ok",
+                    "namespace": namespace,
+                    "name": name,
+                    "revision": rev,
+                    "dry_run": "All",
+                    "data_source": "mock",
+                }
+            patched = _deep_merge(current, patch_body)
+            new_rev = str(int(rev) + 1) if rev.isdigit() else "2"
+            patched.setdefault("metadata", {}).setdefault("annotations", {})[
+                "deployment.kubernetes.io/revision"
+            ] = new_rev
+            _MOCK_STATE.mark_deployment_remediated(namespace, name, patched)
+            return {
+                "status": "patched",
+                "namespace": namespace,
+                "name": name,
+                "revision": new_rev,
+                "data_source": "mock",
+            }
+
+        kwargs: Dict[str, Any] = {"name": name, "namespace": namespace, "body": patch_body}
+        if dry_run:
+            kwargs["dry_run"] = dry_run
+        resp = self._remediation_apps_api.patch_namespaced_deployment(**kwargs)
+        annotations = (getattr(resp, "metadata", None) and resp.metadata.annotations) or {}
+        rev = str(annotations.get("deployment.kubernetes.io/revision", ""))
+        return {
+            "status": "dry_run_ok" if dry_run == "All" else "patched",
+            "namespace": namespace,
+            "name": name,
+            "revision": rev,
+            "dry_run": dry_run or "",
+            "data_source": "kubernetes",
+        }
 
     def check_service_health(self, namespace: str, service_name: str, port: int = 5000, path: str = "/health") -> str:
         """Probe an in-cluster Service health endpoint (best effort)."""

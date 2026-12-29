@@ -79,6 +79,8 @@ class RecommendationOut(BaseModel):
     policy_passed: bool
     policy_violations: List[Dict[str, Any]]
     policy_warnings: List[str]
+    dry_run_passed: bool = False
+    dry_run_message: str = ""
     approval_status: str
     created_at: datetime
     approvals: List[ApprovalRecordOut] = Field(default_factory=list)
@@ -96,6 +98,10 @@ class RemediationRecordOut(BaseModel):
     action: str
     status: str
     applied_patch: Dict[str, Any]
+    revision_before: str = ""
+    revision_after: str = ""
+    diff_text: str = ""
+    dry_run_result: str = ""
     response_summary: str
     error_message: str
     executed_by: str

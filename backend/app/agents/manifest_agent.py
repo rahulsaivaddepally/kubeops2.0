@@ -102,7 +102,7 @@ class ManifestAgent:
             proposed = deepcopy(old_clean)
             cap = cap_by_dep_container.get((dep_name, c_name)) or cap_by_dep.get(dep_name, {})
 
-            changes, patch_json, summary = self._build_fix(
+            changes, patch_json, summary, warnings = self._build_fix(
                 manifest=proposed,
                 incident=incident,
                 capacity_item=cap,
@@ -134,6 +134,7 @@ class ManifestAgent:
                     "patch_json": patch_json,
                     "changes_explanation": changes,
                     "capacity_analysis": cap,
+                    "warnings": warnings,
                 }
             )
 
@@ -169,14 +170,15 @@ class ManifestAgent:
         capacity_item: Dict[str, Any],
         discovery: Dict[str, Any],
         is_mock: bool,
-    ) -> tuple[List[Dict[str, str]], Dict[str, Any], str]:
+    ) -> tuple[List[Dict[str, str]], Dict[str, Any], str, List[str]]:
         failure_type = incident["failure_type"]
         dep_name = incident["deployment_name"]
         target_c_name = incident.get("container_name") or None
         pod_spec = manifest.setdefault("spec", {}).setdefault("template", {}).setdefault("spec", {})
         containers = pod_spec.get("containers") or []
+        warnings: List[str] = []
         if not containers:
-            return [], {}, f"Manual action required: Deployment '{dep_name}' has no containers."
+            return [], {}, f"Manual action required: Deployment '{dep_name}' has no containers.", []
 
         target = _find_container(containers, target_c_name)
         if target is None:
@@ -187,6 +189,7 @@ class ManifestAgent:
                     f"Manual action required: target container '{target_c_name}' was not found in "
                     f"Deployment '{dep_name}' spec.template.spec.containers."
                 ),
+                [],
             )
 
         c_name = target.get("name", "app")
@@ -202,6 +205,14 @@ class ManifestAgent:
                 (entry for entry in env_list if entry.get("name") == "CRASH_ON_START"),
                 None,
             )
+            pod_name = incident.get("pod_name", "")
+            logs_text = str((discovery.get("pod_logs") or {}).get(pod_name) or "").lower()
+            evidence_text = " ".join(str(e.get("detail") or "") for e in (incident.get("evidence") or [])).lower()
+            logs_support_crash_flag = (
+                "crash_on_start=true" in logs_text
+                or "crash_on_start=true" in evidence_text
+                or "crash_on_start" in logs_text
+            )
             if not matched_env or str(matched_env.get("value", "")).lower() != "true":
                 return (
                     [],
@@ -211,6 +222,17 @@ class ManifestAgent:
                         f"active CRASH_ON_START=true flag. Review container logs and root cause; no "
                         f"automatic change proposed."
                     ),
+                    [],
+                )
+            if not logs_support_crash_flag:
+                return (
+                    [],
+                    {},
+                    (
+                        f"Abstaining: '{dep_name}/{c_name}' defines CRASH_ON_START=true, but container "
+                        "logs do not confirm that flag caused the crash. Review previous logs before patching."
+                    ),
+                    [],
                 )
             matched_env["value"] = "false"
             target["env"] = env_list
@@ -220,10 +242,10 @@ class ManifestAgent:
                     "field": f"{field_prefix}.env[CRASH_ON_START]",
                     "before": "true",
                     "after": "false",
-                    "reason": "Disables the existing CRASH_ON_START=true flag so the container stays running.",
+                    "reason": "Logs confirm CRASH_ON_START=true caused the startup exit; disabling it resolves the crash loop.",
                 }
             )
-            summary = f"Set existing CRASH_ON_START=true to false for '{dep_name}/{c_name}'."
+            summary = f"Set existing CRASH_ON_START=true to false for '{dep_name}/{c_name}' (confirmed in logs)."
 
         elif failure_type == "ImagePullBackOff":
             old_image = str(target.get("image", ""))
@@ -254,6 +276,7 @@ class ManifestAgent:
                         f"'{old_image}' in '{dep_name}/{c_name}'. Verify the exact repository, tag, "
                         f"and registry pull permissions before patching."
                     ),
+                    [],
                 )
 
         elif failure_type == "Pending":
@@ -299,6 +322,10 @@ class ManifestAgent:
                         "after": "(removed)",
                         "reason": "Removes unsatisfiable nodeSelector reported by FailedScheduling event.",
                     }
+                )
+                warnings.append(
+                    f"PLACEMENT CHANGE WARNING: Removing nodeSelector {old_sel} allows '{dep_name}' "
+                    "to schedule onto any available node. Confirm workload does not require specialized hardware."
                 )
 
                 # On real clusters, kube-scheduler stops filtering at nodeSelector before reporting
@@ -359,6 +386,7 @@ class ManifestAgent:
                         f"constraints (e.g. PVC, taint, quota, or unknown reason) that cannot be "
                         f"safely auto-patched. Inspect FailedScheduling events."
                     ),
+                    [],
                 )
             summary = f"Address scheduler-evidenced Pending constraints for '{dep_name}'."
 
@@ -369,6 +397,7 @@ class ManifestAgent:
                     [],
                     {},
                     f"Manual action required: {reason}",
+                    [],
                 )
             old_resources = deepcopy(target.get("resources") or {})
             old_reqs = dict(old_resources.get("requests") or {})
@@ -394,29 +423,14 @@ class ManifestAgent:
                     "after": new_resources["limits"]["memory"],
                     "reason": (
                         "Increases memory limit strictly above the OOMKilled threshold while staying "
-                        "within security policy bounds."
+                        "within security policy bounds. Workload memory settings (e.g. ALLOCATE_MEMORY_MB) "
+                        "are preserved untouched so the fault is never hidden."
                     ),
                 }
             )
-            env_list = list(target.get("env") or [])
-            for entry in env_list:
-                if entry.get("name") == "ALLOCATE_MEMORY_MB":
-                    old_alloc = entry.get("value")
-                    entry["value"] = "64"
-                    container_patch["env"] = [{"name": "ALLOCATE_MEMORY_MB", "value": "64"}]
-                    changes.append(
-                        {
-                            "field": f"{field_prefix}.env[ALLOCATE_MEMORY_MB]",
-                            "before": str(old_alloc),
-                            "after": "64",
-                            "reason": "Tunes demo ballast allocation down to a safe baseline.",
-                        }
-                    )
-            if env_list:
-                target["env"] = env_list
             summary = (
                 f"Increase memory limit from {old_mem_limit} to {new_resources['limits']['memory']} "
-                f"for '{dep_name}/{c_name}'."
+                f"for '{dep_name}/{c_name}' (preserving workload config)."
             )
         else:
             return (
@@ -426,6 +440,7 @@ class ManifestAgent:
                     f"Manual action required: failure type '{failure_type}' on '{dep_name}/{c_name}' "
                     f"is diagnosis-only; no automatic patch is supported."
                 ),
+                [],
             )
 
         # Only apply baseline securityContext hardening alongside a real remediation change
@@ -446,4 +461,4 @@ class ManifestAgent:
 
         pod_spec_patch["containers"] = [container_patch]
         patch_json = {"spec": {"template": {"spec": pod_spec_patch}}}
-        return changes, patch_json, summary
+        return changes, patch_json, summary, warnings

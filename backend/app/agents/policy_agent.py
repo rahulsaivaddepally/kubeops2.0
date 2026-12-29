@@ -34,7 +34,8 @@ class PolicyAgent:
             enriched = dict(proposal)
             enriched["policy_passed"] = result.passed
             enriched["policy_violations"] = [v.to_dict() for v in result.violations]
-            enriched["policy_warnings"] = result.warnings
+            merged_warnings = list(proposal.get("warnings") or []) + list(result.warnings)
+            enriched["policy_warnings"] = merged_warnings
             if not result.passed:
                 blocked_count += 1
             validated.append(enriched)

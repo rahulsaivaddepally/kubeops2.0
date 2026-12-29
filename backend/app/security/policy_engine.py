@@ -15,6 +15,34 @@ from app.security.rbac import RBACGuard
 from app.security.sanitizer import is_sensitive_key
 
 DANGEROUS_CAPABILITIES = {"ALL", "SYS_ADMIN", "NET_ADMIN", "SYS_PTRACE", "SYS_MODULE", "DAC_OVERRIDE"}
+GITOPS_KEY_PREFIXES = (
+    "argocd.argoproj.io/",
+    "fluxcd.io/",
+    "kustomize.toolkit.fluxcd.io/",
+    "helm.toolkit.fluxcd.io/",
+)
+
+
+def extract_image_registry(image: str) -> str:
+    """Return the normalized registry host for a container image reference."""
+    raw = (image or "").strip().split("@", 1)[0]
+    first_segment = raw.split("/", 1)[0] if "/" in raw else ""
+    if first_segment and ("." in first_segment or ":" in first_segment or first_segment == "localhost"):
+        return first_segment.lower()
+    if "/" in raw and first_segment == "k8s-ops":
+        return "k8s-ops"
+    return "docker.io"
+
+
+def is_gitops_managed(manifest: Dict[str, Any]) -> Optional[str]:
+    """Return the matching GitOps annotation/label key if workload is GitOps-managed."""
+    metadata = manifest.get("metadata") or {}
+    for bucket in (metadata.get("annotations") or {}, metadata.get("labels") or {}):
+        for key in bucket.keys():
+            key_s = str(key)
+            if key_s.startswith(GITOPS_KEY_PREFIXES):
+                return key_s
+    return None
 
 
 def parse_cpu_millicores(value: str | int | float | None) -> Optional[int]:
@@ -160,6 +188,32 @@ class PolicyEngine:
         template = spec.get("template") or {}
         pod_spec = template.get("spec") or {}
 
+        # FR-05: Refuse direct patching on GitOps-managed workloads
+        gitops_key = is_gitops_managed(manifest)
+        if gitops_key:
+            violations.append(
+                PolicyViolation(
+                    "GITOPS_MANAGED",
+                    "critical",
+                    (
+                        f"Deployment is GitOps-managed (marker '{gitops_key}'). Direct cluster patching is "
+                        "refused in this non-GitOps lab — submit a PR to the Git repository instead."
+                    ),
+                )
+            )
+
+        # NFR-02: Enforce lab replica cap
+        replicas = spec.get("replicas")
+        max_reps = int(getattr(self.settings, "max_replicas", 4))
+        if replicas is not None and int(replicas) > max_reps:
+            violations.append(
+                PolicyViolation(
+                    "REPLICA_CAP_EXCEEDED",
+                    "high",
+                    f"Deployment replicas ({replicas}) exceeds lab quota cap (MAX_REPLICAS={max_reps}).",
+                )
+            )
+
         # Pod-level host escape checks
         for flag in ("hostNetwork", "hostPID", "hostIPC"):
             if pod_spec.get(flag) is True:
@@ -241,16 +295,27 @@ class PolicyEngine:
                     )
                 )
 
-            # Image tag warning
+            # Image tag warning & approved registry check
             image = str(container.get("image", ""))
             if not image:
                 violations.append(
                     PolicyViolation("MISSING_IMAGE", "high", f"{label} has no container image.")
                 )
-            elif image.endswith(":latest") or ":" not in image.split("/")[-1]:
-                warn_list.append(
-                    f"{label} image '{image}' uses ':latest' or no explicit tag. Prefer pinned version tags in production."
-                )
+            else:
+                if image.endswith(":latest") or ":" not in image.split("/")[-1]:
+                    warn_list.append(
+                        f"{label} image '{image}' uses ':latest' or no explicit tag. Prefer pinned version tags in production."
+                    )
+                registry = extract_image_registry(image)
+                approved = getattr(self.settings, "approved_registry_list", [])
+                if approved and registry not in approved:
+                    violations.append(
+                        PolicyViolation(
+                            "UNAPPROVED_REGISTRY",
+                            "high",
+                            f"{label} image registry '{registry}' is not in approved registries ({', '.join(approved)}).",
+                        )
+                    )
 
             # Secret-looking plaintext env check
             for env in container.get("env") or []:

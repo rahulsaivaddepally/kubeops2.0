@@ -138,13 +138,40 @@ class RemediationExecutor:
             )
             return self._record_result(db, recommendation, "denied", "", msg, actor)
 
-        # Gate 5: Apply strictly scoped patch through Kubernetes client (never shell)
+        # Gate 5: Server-side dry run (`dry_run="All"`) immediately before applying
+        revision_before = str(
+            ((live_raw.get("metadata") or {}).get("annotations") or {}).get(
+                "deployment.kubernetes.io/revision", ""
+            )
+        )
+        try:
+            dry_resp = self.client.dry_run_patch_deployment(
+                namespace=ns, name=name, patch_body=patch_json
+            )
+            dry_run_result = f"passed ({dry_resp.get('status')}, source={dry_resp.get('data_source')})"
+        except Exception as exc:
+            err = f"Remediation refused: server-side dry run failed for '{ns}/{name}': {exc}"
+            record_audit_event(db, actor, "remediation_dry_run_failed", kind, name, ns, "denied", {"error": str(exc)})
+            return self._record_result(
+                db,
+                recommendation,
+                "failed",
+                "",
+                err,
+                actor,
+                revision_before=revision_before,
+                dry_run_result=f"failed: {exc}"[:255],
+            )
+
+        # Gate 6: Apply strictly scoped patch through Kubernetes client (never shell)
         try:
             logger.info("Applying approved patch to %s/%s (%s) approved by %s", ns, name, kind, approval.operator_name)
             result = self.client.patch_deployment(namespace=ns, name=name, patch_body=patch_json)
+            revision_after = str(result.get("revision") or "")
             summary = (
                 f"Applied approved patch to {kind} '{ns}/{name}' "
-                f"(approved by '{approval.operator_name}', source={result.get('data_source')})."
+                f"(rev {revision_before or '?'} -> {revision_after or '?'}, "
+                f"approved by '{approval.operator_name}', source={result.get('data_source')})."
             )
             record_audit_event(
                 db,
@@ -154,14 +181,39 @@ class RemediationExecutor:
                 name,
                 ns,
                 "success",
-                {"recommendation_id": recommendation.id, "approved_by": approval.operator_name},
+                {
+                    "recommendation_id": recommendation.id,
+                    "approved_by": approval.operator_name,
+                    "revision_before": revision_before,
+                    "revision_after": revision_after,
+                    "dry_run_result": dry_run_result,
+                },
             )
-            return self._record_result(db, recommendation, "succeeded", summary, "", actor)
+            return self._record_result(
+                db,
+                recommendation,
+                "succeeded",
+                summary,
+                "",
+                actor,
+                revision_before=revision_before,
+                revision_after=revision_after,
+                dry_run_result=dry_run_result,
+            )
         except Exception as exc:
             err = f"Failed to patch {kind} '{ns}/{name}': {exc}"
             logger.exception(err)
             record_audit_event(db, actor, "remediation_failed", kind, name, ns, "error", {"error": str(exc)})
-            return self._record_result(db, recommendation, "failed", "", err, actor)
+            return self._record_result(
+                db,
+                recommendation,
+                "failed",
+                "",
+                err,
+                actor,
+                revision_before=revision_before,
+                dry_run_result=dry_run_result,
+            )
 
     @staticmethod
     def _record_result(
@@ -171,6 +223,9 @@ class RemediationExecutor:
         summary: str,
         error: str,
         actor: str,
+        revision_before: str = "",
+        revision_after: str = "",
+        dry_run_result: str = "",
     ) -> Dict[str, Any]:
         rec = RemediationRecord(
             report_id=recommendation.report_id,
@@ -181,6 +236,10 @@ class RemediationExecutor:
             action="patch_deployment",
             status=status,
             applied_patch=recommendation.patch_json if status == "succeeded" else {},
+            revision_before=str(revision_before)[:40],
+            revision_after=str(revision_after)[:40],
+            diff_text=recommendation.diff_text or "",
+            dry_run_result=str(dry_run_result)[:255],
             response_summary=summary,
             error_message=error,
             executed_by=str(actor)[:255],
@@ -195,6 +254,9 @@ class RemediationExecutor:
             "name": rec.target_name,
             "kind": rec.target_kind,
             "status": status,
+            "revision_before": rec.revision_before,
+            "revision_after": rec.revision_after,
+            "dry_run_result": rec.dry_run_result,
             "summary": summary,
             "error": error,
         }

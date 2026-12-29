@@ -302,6 +302,26 @@ class OperationsWorkflowOrchestrator:
 
         for prop in validated:
             linked_inc = incident_map.get(prop["resource_name"])
+            policy_passed = bool(prop.get("policy_passed", False))
+            dry_run_passed = False
+            dry_run_message = "skipped (policy blocked)"
+            if policy_passed and prop.get("patch_json"):
+                try:
+                    dry_resp = self.cluster_client.dry_run_patch_deployment(
+                        namespace=prop["namespace"],
+                        name=prop["resource_name"],
+                        patch_body=prop["patch_json"],
+                    )
+                    dry_run_passed = True
+                    dry_run_message = f"passed ({dry_resp.get('status')}, source={dry_resp.get('data_source')})"
+                except Exception as exc:
+                    dry_run_passed = False
+                    dry_run_message = f"failed: {exc}"[:255]
+                    policy_passed = False
+                    prop["policy_violations"] = list(prop.get("policy_violations") or []) + [
+                        {"rule": "DRY_RUN_FAILED", "severity": "critical", "message": dry_run_message}
+                    ]
+
             rec = Recommendation(
                 report_id=report.id,
                 incident_id=linked_inc.id if linked_inc else None,
@@ -315,10 +335,12 @@ class OperationsWorkflowOrchestrator:
                 patch_json=prop.get("patch_json", {}),
                 changes_explanation=prop.get("changes_explanation", []),
                 capacity_analysis=prop.get("capacity_analysis", {}),
-                policy_passed=bool(prop.get("policy_passed", False)),
+                policy_passed=policy_passed,
                 policy_violations=prop.get("policy_violations", []),
                 policy_warnings=prop.get("policy_warnings", []),
-                approval_status="pending" if prop.get("policy_passed") else "blocked_by_policy",
+                dry_run_passed=dry_run_passed,
+                dry_run_message=dry_run_message,
+                approval_status="pending" if policy_passed else "blocked_by_policy",
             )
             db.add(rec)
 
@@ -732,6 +754,24 @@ class OperationsWorkflowOrchestrator:
             yaml_text=proposed_yaml,
             target_namespace=incident.namespace,
         )
+        violations_list = [v.to_dict() for v in policy_result.violations]
+        policy_passed = policy_result.passed
+        dry_run_passed = False
+        dry_run_message = "skipped (policy blocked)"
+        if policy_passed:
+            try:
+                dry_resp = self.cluster_client.dry_run_patch_deployment(
+                    namespace=incident.namespace,
+                    name=incident.deployment_name,
+                    patch_body=patch_json,
+                )
+                dry_run_passed = True
+                dry_run_message = f"passed ({dry_resp.get('status')}, source={dry_resp.get('data_source')})"
+            except Exception as exc:
+                dry_run_passed = False
+                dry_run_message = f"failed: {exc}"[:255]
+                policy_passed = False
+                violations_list.append({"rule": "DRY_RUN_FAILED", "severity": "critical", "message": dry_run_message})
 
         # Supersede any older pending recommendation for this same deployment
         db.query(Recommendation).filter(
@@ -753,10 +793,12 @@ class OperationsWorkflowOrchestrator:
             patch_json=patch_json,
             changes_explanation=changes,
             capacity_analysis={},
-            policy_passed=policy_result.passed,
-            policy_violations=[v.to_dict() for v in policy_result.violations],
+            policy_passed=policy_passed,
+            policy_violations=violations_list,
             policy_warnings=policy_result.warnings,
-            approval_status="pending" if policy_result.passed else "blocked_by_policy",
+            dry_run_passed=dry_run_passed,
+            dry_run_message=dry_run_message,
+            approval_status="pending" if policy_passed else "blocked_by_policy",
         )
         db.add(rec)
         db.flush()
@@ -774,14 +816,16 @@ class OperationsWorkflowOrchestrator:
             resource_type="Deployment",
             resource_name=incident.deployment_name,
             namespace=incident.namespace,
-            outcome="success" if policy_result.passed else "denied",
+            outcome="success" if policy_passed else "denied",
             details={
                 "report_id": report.id,
                 "incident_id": incident.id,
                 "recommendation_id": rec.id,
                 "old_image": old_image,
                 "new_image": cleaned_image,
-                "policy_passed": policy_result.passed,
+                "policy_passed": policy_passed,
+                "dry_run_passed": dry_run_passed,
+                "dry_run_message": dry_run_message,
                 "violations": rec.policy_violations,
             },
         )
@@ -796,6 +840,8 @@ class OperationsWorkflowOrchestrator:
             "policy_passed": rec.policy_passed,
             "policy_violations": rec.policy_violations,
             "policy_warnings": rec.policy_warnings,
+            "dry_run_passed": rec.dry_run_passed,
+            "dry_run_message": rec.dry_run_message,
             "approval_status": rec.approval_status,
             "diff_text": rec.diff_text,
             "report_status": report.status,

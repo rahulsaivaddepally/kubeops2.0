@@ -27,12 +27,35 @@ def get_eks_connector() -> EKSClusterConnector:
     return EKSClusterConnector(orchestrator=get_orchestrator())
 
 
-def verify_operator_token(x_api_token: Optional[str] = Header(default=None)) -> None:
-    """Enforce API_AUTH_TOKEN header on all non-health endpoints when configured."""
-    expected = get_settings().api_auth_token.strip()
-    if expected:
-        if not x_api_token or not secrets.compare_digest(x_api_token, expected):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or missing X-API-Token header.",
-            )
+def resolve_authenticated_operator(x_api_token: Optional[str]) -> Optional[str]:
+    """Return the authenticated operator identity derived from token config, or None if unauthorized."""
+    cfg = get_settings()
+    token_map = cfg.token_identity_map
+    shared_expected = cfg.api_auth_token.strip()
+
+    if not token_map and not shared_expected:
+        # Unauthenticated dev/test mode only (production startup refuses empty tokens).
+        return "local-dev-operator"
+
+    if not x_api_token:
+        return None
+
+    for tok, ident in token_map.items():
+        if secrets.compare_digest(x_api_token, tok):
+            return ident
+
+    if shared_expected and secrets.compare_digest(x_api_token, shared_expected):
+        return "authenticated-operator"
+
+    return None
+
+
+def verify_operator_token(x_api_token: Optional[str] = Header(default=None)) -> str:
+    """Enforce API_AUTH_TOKEN / API_AUTH_TOKENS header and return derived operator identity."""
+    identity = resolve_authenticated_operator(x_api_token)
+    if identity is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing X-API-Token header.",
+        )
+    return identity

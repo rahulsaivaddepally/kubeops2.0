@@ -39,6 +39,8 @@ def list_approvals(db: Session = Depends(get_db)):
                 "summary": r.summary,
                 "policy_passed": r.policy_passed,
                 "policy_warnings": r.policy_warnings,
+                "dry_run_passed": r.dry_run_passed,
+                "dry_run_message": r.dry_run_message,
                 "approval_status": r.approval_status,
                 "changes_explanation": r.changes_explanation,
                 "diff_text": r.diff_text,
@@ -62,20 +64,22 @@ def list_approvals(db: Session = Depends(get_db)):
     }
 
 
-@router.post("/image-override", dependencies=[Depends(verify_operator_token)], status_code=status.HTTP_201_CREATED)
+@router.post("/image-override", status_code=status.HTTP_201_CREATED)
 def propose_image_override(
     payload: ImageOverrideRequest,
+    auth_operator: str = Depends(verify_operator_token),
     orchestrator: OperationsWorkflowOrchestrator = Depends(get_orchestrator),
     db: Session = Depends(get_db),
 ):
     """Create a policy-validated approval request for an operator-supplied image fix."""
+    effective_actor = auth_operator if auth_operator != "local-dev-operator" else payload.requested_by
     try:
         return orchestrator.propose_image_override(
             db=db,
             report_id=payload.report_id,
             incident_id=payload.incident_id,
             new_image=payload.new_image,
-            requested_by=payload.requested_by,
+            requested_by=effective_actor,
         )
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
@@ -85,19 +89,22 @@ def propose_image_override(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
 
-@router.post("/{recommendation_id}/approve", dependencies=[Depends(verify_operator_token)])
+@router.post("/{recommendation_id}/approve")
 def approve_recommendation(
     recommendation_id: int,
     payload: ApprovalDecisionRequest,
     async_verify: bool = Query(default=False, description="Run 180s verification polling in the background"),
+    auth_operator: str = Depends(verify_operator_token),
     orchestrator: OperationsWorkflowOrchestrator = Depends(get_orchestrator),
     db: Session = Depends(get_db),
 ):
+    # Derive approver identity strictly from the authenticated token (never free-text when auth is active)
+    effective_operator = auth_operator if auth_operator != "local-dev-operator" else payload.operator_name
     try:
         return orchestrator.approve_and_resume(
             db=db,
             recommendation_id=recommendation_id,
-            operator_name=payload.operator_name,
+            operator_name=effective_operator,
             comment=payload.comment,
             async_verify=async_verify,
         )
@@ -109,18 +116,20 @@ def approve_recommendation(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
 
 
-@router.post("/{recommendation_id}/reject", dependencies=[Depends(verify_operator_token)])
+@router.post("/{recommendation_id}/reject")
 def reject_recommendation(
     recommendation_id: int,
     payload: ApprovalDecisionRequest,
+    auth_operator: str = Depends(verify_operator_token),
     orchestrator: OperationsWorkflowOrchestrator = Depends(get_orchestrator),
     db: Session = Depends(get_db),
 ):
+    effective_operator = auth_operator if auth_operator != "local-dev-operator" else payload.operator_name
     try:
         return orchestrator.reject_recommendation(
             db=db,
             recommendation_id=recommendation_id,
-            operator_name=payload.operator_name,
+            operator_name=effective_operator,
             comment=payload.comment,
         )
     except LookupError as exc:

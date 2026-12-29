@@ -27,11 +27,12 @@ logger = logging.getLogger(__name__)
 
 
 def validate_startup_security(cfg: Settings) -> None:
-    """Refuse to start in production without an API_AUTH_TOKEN configured."""
-    if cfg.app_env.lower().strip() == "production" and not cfg.api_auth_token.strip():
+    """Refuse to start in production without API_AUTH_TOKEN or API_AUTH_TOKENS configured."""
+    has_token = bool(cfg.api_auth_token.strip()) or bool(cfg.token_identity_map)
+    if cfg.app_env.lower().strip() == "production" and not has_token:
         raise RuntimeError(
-            "Refusing to start in production without API_AUTH_TOKEN set. "
-            "Set a strong API_AUTH_TOKEN via environment variable or AWS Secrets Manager."
+            "Refusing to start in production without API_AUTH_TOKEN or API_AUTH_TOKENS set. "
+            "Set a strong token via environment variable or Secret."
         )
 
 

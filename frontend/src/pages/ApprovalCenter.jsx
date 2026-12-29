@@ -156,6 +156,17 @@ export default function ApprovalCenter() {
                   </strong>
                   <code>{item.namespace}</code>
                   <StatusBadge value={item.policy_passed ? "allowed" : "denied"} />
+                  {item.dry_run_message && (
+                    <span
+                      className="pill"
+                      style={{
+                        borderColor: item.dry_run_passed ? "rgba(34,197,94,0.4)" : "rgba(239,68,68,0.4)",
+                        color: item.dry_run_passed ? "#86efac" : "#fca5a5",
+                      }}
+                    >
+                      Dry run: {item.dry_run_passed ? "passed" : "failed"}
+                    </span>
+                  )}
                 </div>
                 <div className="row-actions">
                   {confirmApproveId === item.id ? (

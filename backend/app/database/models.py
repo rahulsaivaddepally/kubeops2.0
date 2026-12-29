@@ -107,6 +107,8 @@ class Recommendation(Base):
     policy_passed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     policy_violations: Mapped[List[Dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
     policy_warnings: Mapped[List[str]] = mapped_column(JSON, default=list, nullable=False)
+    dry_run_passed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    dry_run_message: Mapped[str] = mapped_column(String(255), default="", nullable=False)
     approval_status: Mapped[str] = mapped_column(String(40), default="pending", nullable=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
@@ -155,6 +157,10 @@ class RemediationRecord(Base):
     action: Mapped[str] = mapped_column(String(80), default="patch_deployment", nullable=False)
     status: Mapped[str] = mapped_column(String(40), nullable=False, index=True)  # succeeded | failed | denied
     applied_patch: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    revision_before: Mapped[str] = mapped_column(String(40), default="", nullable=False)
+    revision_after: Mapped[str] = mapped_column(String(40), default="", nullable=False)
+    diff_text: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    dry_run_result: Mapped[str] = mapped_column(String(255), default="", nullable=False)
     response_summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
     error_message: Mapped[str] = mapped_column(Text, default="", nullable=False)
     executed_by: Mapped[str] = mapped_column(String(255), default="remediation-executor", nullable=False)
