@@ -1,0 +1,132 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: k8s-ops-backend-config
+  namespace: k8s-ops
+data:
+  APP_ENV: "production"
+  LOG_LEVEL: "INFO"
+  K8S_MODE: "incluster"
+  AI_PROVIDER: "mock"
+  READONLY_NAMESPACES: "dev-team,test-team"
+  ALLOWED_NAMESPACES: "dev-team"
+  REMEDIATION_ENABLED: "true"
+  MAX_CPU_LIMIT_MILLICORES: "2000"
+  MAX_MEMORY_LIMIT_MI: "2048"
+  VERIFICATION_TIMEOUT_SECONDS: "180"
+  PROMETHEUS_URL: "http://kube-prometheus-stack-prometheus.monitoring.svc.cluster.local:9090"
+  CORS_ORIGINS: "http://localhost:8080,http://127.0.0.1:8080"
+  AUTO_MONITOR_ENABLED: "true"
+  AUTO_MONITOR_INTERVAL_SECONDS: "30"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: k8s-ops-backend
+  namespace: k8s-ops
+  labels:
+    app: k8s-ops-backend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: k8s-ops-backend
+  template:
+    metadata:
+      labels:
+        app: k8s-ops-backend
+    spec:
+      serviceAccountName: k8s-ops-discovery
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      containers:
+        - name: backend
+          image: k8s-ops-backend:kind
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+          env:
+            - name: REMEDIATION_TOKEN_PATH
+              value: /var/run/secrets/remediator/token
+          envFrom:
+            - configMapRef:
+                name: k8s-ops-backend-config
+            - secretRef:
+                name: k8s-ops-backend-secrets
+          volumeMounts:
+            - name: remediator-token
+              mountPath: /var/run/secrets/remediator
+              readOnly: true
+          resources:
+            requests:
+              cpu: 150m
+              memory: 256Mi
+            limits:
+              cpu: 1000m
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            httpGet:
+              path: /api/health/ready
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 8000
+            initialDelaySeconds: 20
+            periodSeconds: 20
+      volumes:
+        - name: remediator-token
+          secret:
+            secretName: k8s-ops-remediator-token
+            items:
+              - key: token
+                path: token
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: k8s-ops-frontend
+  namespace: k8s-ops
+  labels:
+    app: k8s-ops-frontend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: k8s-ops-frontend
+  template:
+    metadata:
+      labels:
+        app: k8s-ops-frontend
+    spec:
+      containers:
+        - name: frontend
+          image: k8s-ops-frontend:kind
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 80
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 80
+            initialDelaySeconds: 5
+            periodSeconds: 10

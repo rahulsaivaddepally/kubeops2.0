@@ -22,6 +22,7 @@ npm-debug.log*
 # Environment & Secrets (NEVER commit real credentials!)
 .env
 .env.local
+.kind-secrets.local
 *.pem
 *.key
 kubeconfig
