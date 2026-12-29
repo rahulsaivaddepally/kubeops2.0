@@ -49,6 +49,21 @@ def test_list_namespaces_raises_on_401_unauthorized_instead_of_swallowing(test_s
         client.list_namespaces()
 
 
+def test_generate_eks_bearer_token_supports_readonly_credentials():
+    from botocore.credentials import ReadOnlyCredentials
+
+    ro_creds = ReadOnlyCredentials("AKIAFAKE", "FAKE", "TOKENTEST")
+    with patch("app.services.eks_connector.boto3.session.Session") as mock_session_cls:
+        sess = mock_session_cls.return_value
+        sess.get_credentials.return_value = ro_creds
+        sess.client.return_value.meta.service_model.service_id = "STS"
+        sess._session.get_component.return_value = MagicMock()
+        with patch("app.services.eks_connector.RequestSigner") as mock_signer:
+            mock_signer.return_value.generate_presigned_url.return_value = "https://sts.eu-central-1.amazonaws.com/?sig=ok"
+            token = generate_eks_bearer_token("quickbite-cluster", "eu-central-1")
+    assert token.startswith("k8s-aws-v1.")
+
+
 def test_generate_eks_bearer_token_returns_k8s_aws_v1_prefix():
     fake_creds = SimpleNamespace(access_key="AKIAFAKE", secret_key="FAKE", token=None)
     fake_creds.get_frozen_credentials = lambda: fake_creds

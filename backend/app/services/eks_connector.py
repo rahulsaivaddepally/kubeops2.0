@@ -70,7 +70,12 @@ def generate_eks_bearer_token(cluster_name: str, region: str) -> str:
     credentials = session.get_credentials()
     if credentials is None:
         raise NoCredentialsError()
-    frozen = credentials.get_frozen_credentials()
+    # RefreshableCredentials provides get_frozen_credentials(); ReadOnlyCredentials is already frozen.
+    frozen = (
+        credentials.get_frozen_credentials()
+        if hasattr(credentials, "get_frozen_credentials")
+        else credentials
+    )
 
     sts_client = session.client("sts", region_name=region)
     service_id = sts_client.meta.service_model.service_id
