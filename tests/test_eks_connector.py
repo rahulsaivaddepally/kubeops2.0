@@ -32,8 +32,26 @@ def test_list_eks_clusters_handles_missing_aws_credentials_gracefully(test_setti
     assert "credentials" in res["error"].lower()
 
 
+def test_list_namespaces_raises_on_401_unauthorized_instead_of_swallowing(test_settings):
+    from kubernetes.client.exceptions import ApiException
+    from app.kubernetes.cluster_client import KubernetesClusterClient
+    from app.security.rbac import RBACGuard
+    import pytest
+
+    client = KubernetesClusterClient.__new__(KubernetesClusterClient)
+    client.settings = test_settings
+    client.rbac = RBACGuard(test_settings)
+    client.is_mock = False
+    client._core_api = MagicMock()
+    client._core_api.list_namespace.side_effect = ApiException(status=401, reason="Unauthorized")
+
+    with pytest.raises(PermissionError, match="401 Unauthorized"):
+        client.list_namespaces()
+
+
 def test_generate_eks_bearer_token_returns_k8s_aws_v1_prefix():
     fake_creds = SimpleNamespace(access_key="AKIAFAKE", secret_key="FAKE", token=None)
+    fake_creds.get_frozen_credentials = lambda: fake_creds
     with patch("app.services.eks_connector.boto3.session.Session") as mock_session_cls:
         sess = mock_session_cls.return_value
         sess.get_credentials.return_value = fake_creds

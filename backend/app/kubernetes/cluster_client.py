@@ -618,8 +618,14 @@ class KubernetesClusterClient:
             names = [ns.metadata.name for ns in resp.items]
             return [ns for ns in names if self.rbac.can_discover(ns).allowed]
         except Exception as exc:
-            # Least-privilege namespace-scoped ServiceAccounts do not have cluster-wide
-            # permission to list namespaces (403). Fall back to configured READONLY_NAMESPACES.
+            # Never swallow 401 Unauthorized — surface authentication errors clearly!
+            if getattr(exc, "status", None) == 401:
+                raise PermissionError(
+                    "Kubernetes API returned 401 Unauthorized. Ensure the KubeOps EC2 IAM Role "
+                    "is added to EKS Access Entries (or aws-auth ConfigMap) with least-privilege permissions."
+                ) from exc
+            # Least-privilege namespace-scoped ServiceAccounts get 403 on cluster-wide
+            # list_namespace(). Fall back to configured READONLY_NAMESPACES.
             logger.warning(
                 "Cluster-wide list_namespace() denied or unavailable (%s); falling back to READONLY_NAMESPACES.",
                 exc,
