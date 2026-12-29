@@ -49,13 +49,10 @@ class CapacityAgent:
         incidents_by_dep = {i["deployment_name"]: i for i in incidents}
         incidents_by_pod = {i["pod_name"]: i for i in incidents}
 
-        # Try Prometheus first (optional), then Kubernetes Metrics Server (optional)
+        # Try Prometheus first (optional), then Kubernetes Metrics Server (optional).
+        # Note: standard CPU autoscaling/v2 HPA specifically requires metrics-server (`metrics.k8s.io`).
         prom_metrics = self.prometheus.get_namespace_pod_metrics(namespace)
-        ms_metrics = (
-            self.client.get_metrics_server_pods(namespace)
-            if not prom_metrics["available"]
-            else {"available": False, "source": "none", "pods": {}}
-        )
+        ms_metrics = self.client.get_metrics_server_pods(namespace)
 
         active_metrics_source = (
             "prometheus"
@@ -63,6 +60,9 @@ class CapacityAgent:
             else ("metrics-server" if ms_metrics["available"] else "none")
         )
         metrics_by_pod = prom_metrics["pods"] if prom_metrics["available"] else ms_metrics["pods"]
+        settings = getattr(self.client, "settings", None) or get_settings()
+        max_replicas = int(getattr(settings, "max_replicas", 4))
+        hpa_recommendations: List[Dict[str, Any]] = []
 
         recommendations: List[Dict[str, Any]] = []
         for pod in discovery.get("pods", []):
@@ -189,6 +189,79 @@ class CapacityAgent:
                     "memory_limit_mi": rec_mem_lim,
                 }
 
+            # FR-06 / AC-04: Advisory autoscaling/v2 HPA recommendation ONLY when metrics-server
+            # responds AND CPU requests are configured. Prometheus alone does NOT satisfy HPA!
+            if not ms_metrics["available"]:
+                if prom_metrics["available"]:
+                    hpa_advice = {
+                        "available": False,
+                        "status": "evidence_unavailable",
+                        "action": "none",
+                        "usage_numbers": None,
+                        "reason": (
+                            "Prometheus alone does not make standard CPU HPA work; "
+                            "metrics-server (metrics.k8s.io) is unavailable. No autoscaling action taken."
+                        ),
+                        "manifest": None,
+                    }
+                else:
+                    hpa_advice = {
+                        "available": False,
+                        "status": "evidence_unavailable",
+                        "action": "none",
+                        "usage_numbers": None,
+                        "reason": (
+                            "Evidence unavailable: neither metrics-server (metrics.k8s.io) nor Prometheus "
+                            "is responding. No usage-based HPA recommendation or autoscaling action taken."
+                        ),
+                        "manifest": None,
+                    }
+            elif cur_cpu_req is None:
+                hpa_advice = {
+                    "available": False,
+                    "status": "missing_cpu_request",
+                    "action": "none",
+                    "usage_numbers": None,
+                    "reason": (
+                        "Cannot recommend CPU-based autoscaling/v2 HPA because container "
+                        f"'{container.get('name', '')}' has no CPU request configured."
+                    ),
+                    "manifest": None,
+                }
+            else:
+                ms_usage = ms_metrics["pods"].get(pod["name"])
+                hpa_manifest = {
+                    "apiVersion": "autoscaling/v2",
+                    "kind": "HorizontalPodAutoscaler",
+                    "metadata": {"name": f"{dep}-hpa", "namespace": namespace},
+                    "spec": {
+                        "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": dep},
+                        "minReplicas": 1,
+                        "maxReplicas": max(1, min(max_replicas, 4)),
+                        "metrics": [
+                            {
+                                "type": "Resource",
+                                "resource": {
+                                    "name": "cpu",
+                                    "target": {"type": "Utilization", "averageUtilization": 70},
+                                },
+                            }
+                        ],
+                    },
+                }
+                hpa_advice = {
+                    "available": True,
+                    "status": "advisory_ready",
+                    "action": "advisory_only",
+                    "usage_numbers": ms_usage,
+                    "reason": (
+                        "metrics-server (metrics.k8s.io) responded and CPU requests are defined. "
+                        "Advisory autoscaling/v2 HPA manifest generated (NOT applied automatically)."
+                    ),
+                    "manifest": hpa_manifest,
+                }
+            hpa_recommendations.append({"deployment": dep, "container": container.get("name", ""), **hpa_advice})
+
             recommendations.append(
                 {
                     "deployment": dep,
@@ -198,6 +271,7 @@ class CapacityAgent:
                     "metrics_source": active_metrics_source,
                     "actual_usage": live if live else None,
                     "can_increase_memory": can_increase_memory,
+                    "hpa_advice": hpa_advice,
                     "current": {
                         "cpu_request_m": cur_cpu_req,
                         "cpu_limit_m": cur_cpu_lim,
@@ -211,15 +285,19 @@ class CapacityAgent:
             )
 
         logger.info(
-            "[%s] Analyzed %d pod(s) (metrics_source=%s)",
+            "[%s] Analyzed %d pod(s) (metrics_source=%s, metrics_server_available=%s)",
             self.name,
             len(recommendations),
             active_metrics_source,
+            ms_metrics["available"],
         )
         return {
             "agent": self.name,
             "prometheus_available": prom_metrics["available"],
             "prometheus_reason": prom_metrics.get("reason", ""),
+            "metrics_server_available": ms_metrics["available"],
+            "metrics_server_reason": ms_metrics.get("reason", ""),
             "metrics_source": active_metrics_source,
+            "hpa_recommendations": hpa_recommendations,
             "pod_analyses": recommendations,
         }

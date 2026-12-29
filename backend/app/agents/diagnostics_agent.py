@@ -13,6 +13,7 @@ enriches the explanation using the configured LLMService.
 import logging
 from typing import Any, Dict, List
 
+from app.rag.retriever import TroubleshootingRetriever
 from app.services.llm_service import LLMService
 
 logger = logging.getLogger(__name__)
@@ -23,8 +24,13 @@ class DiagnosticsAgent:
 
     name = "diagnostics_agent"
 
-    def __init__(self, llm_service: LLMService | None = None):
+    def __init__(
+        self,
+        llm_service: LLMService | None = None,
+        retriever: TroubleshootingRetriever | None = None,
+    ):
         self.llm = llm_service or LLMService()
+        self.retriever = retriever or TroubleshootingRetriever()
 
     def run(self, discovery: Dict[str, Any]) -> Dict[str, Any]:
         namespace = discovery["namespace"]
@@ -71,6 +77,20 @@ class DiagnosticsAgent:
             if llm_result.get("warning"):
                 llm_warnings.append(llm_result["warning"])
 
+            guides = self.retriever.retrieve(
+                query=f"{detected['failure_type']} {detected['root_cause']}",
+                top_k=1,
+            )
+            cited_guide = guides[0] if guides else None
+            enriched_evidence = list(detected["evidence"])
+            if cited_guide:
+                enriched_evidence.append(
+                    {
+                        "source": f"guide:{cited_guide['guide_id']}",
+                        "detail": f"{cited_guide['title']} ({cited_guide['source_path']}, score={cited_guide['score']})",
+                    }
+                )
+
             incident = {
                 "namespace": namespace,
                 "deployment_name": deployment_name,
@@ -84,7 +104,8 @@ class DiagnosticsAgent:
                 "root_cause": detected["root_cause"],
                 "ai_explanation": llm_result["explanation"],
                 "ai_provider": llm_result["provider"],
-                "evidence": detected["evidence"],
+                "cited_guide": cited_guide,
+                "evidence": enriched_evidence,
                 "status": "open",
             }
             incident_index[dedup_key] = incident

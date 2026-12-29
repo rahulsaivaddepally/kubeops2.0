@@ -49,6 +49,18 @@ async def lifespan(_app: FastAPI):
         current_settings.allowed_namespace_list,
     )
     init_db()
+    try:
+        from app.database.session import SessionLocal
+        from app.rag.retriever import TroubleshootingRetriever
+
+        rag_db = SessionLocal()
+        try:
+            synced = TroubleshootingRetriever().sync_to_db(rag_db)
+            logger.info("Indexed %d troubleshooting guide(s) into vector store.", synced)
+        finally:
+            rag_db.close()
+    except Exception as exc:
+        logger.warning("Troubleshooting guide vector sync skipped: %s", exc)
     monitor = get_auto_monitor()
     await monitor.start_background_loop()
     yield
