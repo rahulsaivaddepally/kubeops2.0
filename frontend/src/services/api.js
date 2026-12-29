@@ -100,6 +100,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ operator_name: operatorName, comment }),
     }),
+  proposeImageOverride: (reportId, incidentId, newImage, requestedBy = "platform-operator") =>
+    request("/api/approvals/image-override", {
+      method: "POST",
+      body: JSON.stringify({
+        report_id: reportId,
+        incident_id: incidentId,
+        new_image: newImage,
+        requested_by: requestedBy,
+      }),
+    }),
 
   getHistoryReports: () => request("/api/history/reports"),
   getHistoryIncidents: (severity = "", namespace = "") => {

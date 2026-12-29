@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.api.deps import get_orchestrator, verify_operator_token
 from app.database.models import ApprovalRecord, Recommendation
-from app.database.schemas import ApprovalDecisionRequest
+from app.database.schemas import ApprovalDecisionRequest, ImageOverrideRequest
 from app.database.session import get_db
 from app.orchestrator.workflow import OperationsWorkflowOrchestrator
 
@@ -60,6 +60,29 @@ def list_approvals(db: Session = Depends(get_db)):
             for a in history
         ],
     }
+
+
+@router.post("/image-override", dependencies=[Depends(verify_operator_token)], status_code=status.HTTP_201_CREATED)
+def propose_image_override(
+    payload: ImageOverrideRequest,
+    orchestrator: OperationsWorkflowOrchestrator = Depends(get_orchestrator),
+    db: Session = Depends(get_db),
+):
+    """Create a policy-validated approval request for an operator-supplied image fix."""
+    try:
+        return orchestrator.propose_image_override(
+            db=db,
+            report_id=payload.report_id,
+            incident_id=payload.incident_id,
+            new_image=payload.new_image,
+            requested_by=payload.requested_by,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
 
 @router.post("/{recommendation_id}/approve", dependencies=[Depends(verify_operator_token)])

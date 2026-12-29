@@ -19,6 +19,18 @@ class ApprovalDecisionRequest(BaseModel):
     comment: str = Field(default="", max_length=1000)
 
 
+class ImageOverrideRequest(BaseModel):
+    report_id: int = Field(..., ge=1)
+    incident_id: int = Field(..., ge=1)
+    new_image: str = Field(
+        ...,
+        min_length=2,
+        max_length=255,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._/:@-]*$",
+    )
+    requested_by: str = Field(default="platform-operator", min_length=1, max_length=120)
+
+
 class IncidentOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

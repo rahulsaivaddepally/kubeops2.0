@@ -19,6 +19,8 @@ from copy import deepcopy
 import logging
 from typing import Any, Dict, List
 
+from app.config import Settings, get_settings
+from app.security.policy_engine import parse_cpu_millicores, parse_memory_mi
 from app.services.yaml_utils import clean_k8s_manifest, to_yaml, unified_diff
 
 logger = logging.getLogger(__name__)
@@ -55,6 +57,9 @@ class ManifestAgent:
     """Builds safe proposed YAML manifests and strategic merge patches."""
 
     name = "manifest_agent"
+
+    def __init__(self, settings: Settings | None = None):
+        self.settings = settings or get_settings()
 
     def run(
         self,
@@ -295,6 +300,55 @@ class ManifestAgent:
                         "reason": "Removes unsatisfiable nodeSelector reported by FailedScheduling event.",
                     }
                 )
+
+                # On real clusters, kube-scheduler stops filtering at nodeSelector before reporting
+                # Insufficient cpu/memory. If existing requests/limits ALSO exceed cluster policy caps,
+                # right-size only the violating dimension so the proposal passes PolicyEngine.
+                cur_resources = deepcopy(target.get("resources") or {})
+                cur_reqs = dict(cur_resources.get("requests") or {})
+                cur_lims = dict(cur_resources.get("limits") or {})
+                max_cpu_m = self.settings.max_cpu_limit_millicores
+                max_mem_mi = self.settings.max_memory_limit_mi
+                cpu_exceeds = (
+                    (not insufficient_cpu)
+                    and (
+                        (parse_cpu_millicores(cur_lims.get("cpu")) or 0) > max_cpu_m
+                        or (parse_cpu_millicores(cur_reqs.get("cpu")) or 0) > max_cpu_m
+                    )
+                )
+                mem_exceeds = (
+                    (not insufficient_mem)
+                    and (
+                        (parse_memory_mi(cur_lims.get("memory")) or 0) > max_mem_mi
+                        or (parse_memory_mi(cur_reqs.get("memory")) or 0) > max_mem_mi
+                    )
+                )
+                if cpu_exceeds or mem_exceeds:
+                    new_reqs = dict(cur_reqs)
+                    new_lims = dict(cur_lims)
+                    reasons = []
+                    if cpu_exceeds:
+                        new_reqs["cpu"] = rec_res.get("cpu_request", "100m")
+                        new_lims["cpu"] = rec_res.get("cpu_limit", "300m")
+                        reasons.append(f"CPU exceeded policy maximum ({max_cpu_m}m)")
+                    if mem_exceeds:
+                        new_reqs["memory"] = rec_res.get("memory_request", "128Mi")
+                        new_lims["memory"] = rec_res.get("memory_limit", "256Mi")
+                        reasons.append(f"memory exceeded policy maximum ({max_mem_mi}Mi)")
+                    new_resources = {"requests": new_reqs, "limits": new_lims}
+                    target["resources"] = new_resources
+                    container_patch["resources"] = new_resources
+                    changes.append(
+                        {
+                            "field": f"{field_prefix}.resources",
+                            "before": f"requests={cur_reqs}, limits={cur_lims}",
+                            "after": f"requests={new_reqs}, limits={new_lims}",
+                            "reason": (
+                                "Right-sized policy-violating resources while removing unsatisfiable nodeSelector "
+                                f"({'; '.join(reasons)})."
+                            ),
+                        }
+                    )
 
             if not changes:
                 return (

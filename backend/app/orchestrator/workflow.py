@@ -71,7 +71,7 @@ class OperationsWorkflowOrchestrator:
         self.discovery_agent = DiscoveryAgent(self.cluster_client)
         self.diagnostics_agent = DiagnosticsAgent(self.llm)
         self.capacity_agent = CapacityAgent(self.cluster_client, self.prometheus)
-        self.manifest_agent = ManifestAgent()
+        self.manifest_agent = ManifestAgent(settings=self.settings)
         self.policy_agent = PolicyAgent(self.policy_engine)
         self.verification_agent = VerificationAgent(self.cluster_client)
 
@@ -527,6 +527,163 @@ class OperationsWorkflowOrchestrator:
             "operator_name": operator_name,
             "comment": comment,
             "report_status": report.status if report else "unknown",
+        }
+
+    def propose_image_override(
+        self,
+        db: Session,
+        report_id: int,
+        incident_id: int,
+        new_image: str,
+        requested_by: str = "platform-operator",
+    ) -> Dict[str, Any]:
+        """Create a policy-validated Recommendation for an ImagePullBackOff using an operator-supplied image.
+
+        The AI/LLM never guesses a container image. The human operator supplies the exact
+        verified image ref; KubeOps builds the patch, validates it via PolicyEngine, and
+        places it in Approval Center (or marks it blocked_by_policy if policy rejects it).
+        """
+        from copy import deepcopy
+        from app.services.yaml_utils import clean_k8s_manifest, to_yaml, unified_diff
+
+        report = db.query(DiagnosticReport).filter(DiagnosticReport.id == report_id).first()
+        if not report:
+            raise LookupError(f"Diagnostic report #{report_id} not found.")
+
+        incident = (
+            db.query(DetectedIncident)
+            .filter(DetectedIncident.id == incident_id, DetectedIncident.report_id == report_id)
+            .first()
+        )
+        if not incident:
+            raise LookupError(f"Incident #{incident_id} not found in report #{report_id}.")
+
+        if incident.failure_type not in ("ImagePullBackOff", "ErrImagePull", "InvalidImageName"):
+            raise ValueError(
+                f"Image override is only supported for ImagePullBackOff/ErrImagePull/InvalidImageName "
+                f"(got '{incident.failure_type}')."
+            )
+
+        decision = self.rbac.can_discover(incident.namespace)
+        if not decision.allowed:
+            raise PermissionError(decision.reason)
+
+        raw_manifest = self.cluster_client.get_deployment_manifest(incident.namespace, incident.deployment_name)
+        old_clean = clean_k8s_manifest(raw_manifest)
+        proposed = deepcopy(old_clean)
+
+        pod_spec = proposed.setdefault("spec", {}).setdefault("template", {}).setdefault("spec", {})
+        containers = pod_spec.get("containers") or []
+        target = next((c for c in containers if c.get("name") == incident.container_name), None)
+        if target is None and containers and not incident.container_name:
+            target = containers[0]
+        if target is None:
+            raise LookupError(
+                f"Container '{incident.container_name}' not found in Deployment "
+                f"'{incident.namespace}/{incident.deployment_name}'."
+            )
+
+        c_name = target.get("name", "app")
+        old_image = str(target.get("image", ""))
+        cleaned_image = new_image.strip()
+        target["image"] = cleaned_image
+
+        old_yaml = to_yaml(old_clean)
+        proposed_yaml = to_yaml(proposed)
+        diff_text = unified_diff(old_yaml, proposed_yaml, filename=f"{incident.deployment_name}.yaml")
+        patch_json = {
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [{"name": c_name, "image": cleaned_image}],
+                    }
+                }
+            }
+        }
+        changes = [
+            {
+                "field": f"spec.template.spec.containers[{c_name}].image",
+                "before": old_image,
+                "after": cleaned_image,
+                "reason": (
+                    f"Operator-supplied image override proposed by '{requested_by}' "
+                    "(AI never guesses replacement images)."
+                ),
+            }
+        ]
+        summary = f"Operator image override: replace '{old_image}' with '{cleaned_image}' on '{incident.deployment_name}/{c_name}'."
+
+        policy_result = self.policy_engine.validate_manifest_yaml(
+            yaml_text=proposed_yaml,
+            target_namespace=incident.namespace,
+        )
+
+        # Supersede any older pending recommendation for this same deployment
+        db.query(Recommendation).filter(
+            Recommendation.namespace == incident.namespace,
+            Recommendation.resource_name == incident.deployment_name,
+            Recommendation.approval_status == "pending",
+        ).update({"approval_status": "superseded"}, synchronize_session="fetch")
+
+        rec = Recommendation(
+            report_id=report.id,
+            incident_id=incident.id,
+            namespace=incident.namespace,
+            resource_kind="Deployment",
+            resource_name=incident.deployment_name,
+            summary=summary,
+            old_yaml=old_yaml,
+            proposed_yaml=proposed_yaml,
+            diff_text=diff_text,
+            patch_json=patch_json,
+            changes_explanation=changes,
+            capacity_analysis={},
+            policy_passed=policy_result.passed,
+            policy_violations=[v.to_dict() for v in policy_result.violations],
+            policy_warnings=policy_result.warnings,
+            approval_status="pending" if policy_result.passed else "blocked_by_policy",
+        )
+        db.add(rec)
+        db.flush()
+
+        new_status, new_summary = self._derive_report_status_and_summary(db, report)
+        report.status = new_status
+        report.summary = new_summary
+        db.commit()
+        db.refresh(rec)
+
+        record_audit_event(
+            db,
+            actor=requested_by,
+            action="image_override_proposed",
+            resource_type="Deployment",
+            resource_name=incident.deployment_name,
+            namespace=incident.namespace,
+            outcome="success" if policy_result.passed else "denied",
+            details={
+                "report_id": report.id,
+                "incident_id": incident.id,
+                "recommendation_id": rec.id,
+                "old_image": old_image,
+                "new_image": cleaned_image,
+                "policy_passed": policy_result.passed,
+                "violations": rec.policy_violations,
+            },
+        )
+        return {
+            "recommendation_id": rec.id,
+            "report_id": report.id,
+            "incident_id": incident.id,
+            "namespace": rec.namespace,
+            "resource_name": rec.resource_name,
+            "old_image": old_image,
+            "new_image": cleaned_image,
+            "policy_passed": rec.policy_passed,
+            "policy_violations": rec.policy_violations,
+            "policy_warnings": rec.policy_warnings,
+            "approval_status": rec.approval_status,
+            "diff_text": rec.diff_text,
+            "report_status": report.status,
         }
 
     @staticmethod

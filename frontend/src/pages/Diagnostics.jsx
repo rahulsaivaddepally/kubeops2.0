@@ -16,6 +16,9 @@ export default function Diagnostics() {
   const [running, setRunning] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [imageOverrides, setImageOverrides] = useState({});
+  const [overrideBusyId, setOverrideBusyId] = useState(null);
+  const [overrideFeedback, setOverrideFeedback] = useState(null);
 
   const loadNamespaces = () => {
     api
@@ -83,8 +86,53 @@ export default function Diagnostics() {
     }
   };
 
+  const handleProposeImage = async (inc) => {
+    const newImage = (imageOverrides[inc.id] || "").trim();
+    if (!newImage) {
+      setOverrideFeedback({
+        type: "danger",
+        incidentId: inc.id,
+        text: "Enter a valid container image reference (for example: nginxinc/nginx-unprivileged:1.27-alpine).",
+      });
+      return;
+    }
+    setOverrideBusyId(inc.id);
+    setOverrideFeedback(null);
+    try {
+      const res = await api.proposeImageOverride(selectedReport.id, inc.id, newImage);
+      if (res.policy_passed) {
+        setOverrideFeedback({
+          type: "success",
+          incidentId: inc.id,
+          text: `Approval request #${res.recommendation_id} created (${res.old_image} → ${res.new_image}). Open Approval Center to approve & apply.`,
+        });
+      } else {
+        const reasons = (res.policy_violations || []).map((v) => v.message).join("; ");
+        setOverrideFeedback({
+          type: "danger",
+          incidentId: inc.id,
+          text: `Blocked by security/RBAC policy: ${reasons || "Check policy rules."}`,
+        });
+      }
+      await loadReports(selectedReport.id);
+    } catch (err) {
+      setOverrideFeedback({
+        type: "danger",
+        incidentId: inc.id,
+        text: err.message,
+      });
+    } finally {
+      setOverrideBusyId(null);
+    }
+  };
+
   const incidents = (selectedReport?.incidents || []).filter(
     (inc) => severityFilter === "all" || inc.severity === severityFilter
+  );
+  const pendingRecByDeployment = new Set(
+    (selectedReport?.recommendations || [])
+      .filter((r) => r.approval_status === "pending")
+      .map((r) => r.resource_name)
   );
 
   return (
@@ -190,6 +238,52 @@ export default function Diagnostics() {
                       ))}
                     </ul>
                   </div>
+                  {["ImagePullBackOff", "ErrImagePull", "InvalidImageName"].includes(inc.failure_type) && (
+                    <div
+                      style={{
+                        marginTop: 12,
+                        paddingTop: 10,
+                        borderTop: "1px dashed var(--border)",
+                      }}
+                    >
+                      <div style={{ fontSize: 12.5, marginBottom: 6, color: "var(--text-secondary)" }}>
+                        <strong>Resolve Image Inside KubeOps:</strong> AI never guesses replacement images on live
+                        clusters. Enter the verified image tag below to run Policy validation and send it to Approval Center.
+                        {pendingRecByDeployment.has(inc.deployment_name) && (
+                          <span style={{ color: "#86efac", marginLeft: 8 }}>
+                            (Pending approval already exists — open Approval Center.)
+                          </span>
+                        )}
+                      </div>
+                      <div className="row-actions">
+                        <input
+                          value={imageOverrides[inc.id] || ""}
+                          onChange={(e) =>
+                            setImageOverrides((prev) => ({ ...prev, [inc.id]: e.target.value }))
+                          }
+                          placeholder="e.g. nginxinc/nginx-unprivileged:1.27-alpine"
+                          style={{ flex: 1, minWidth: 260 }}
+                        />
+                        <button
+                          className="btn btn-primary"
+                          disabled={overrideBusyId === inc.id}
+                          onClick={() => handleProposeImage(inc)}
+                        >
+                          {overrideBusyId === inc.id ? "Validating..." : "Validate & Send to Approval"}
+                        </button>
+                      </div>
+                      {overrideFeedback && overrideFeedback.incidentId === inc.id && (
+                        <div
+                          className={`banner ${
+                            overrideFeedback.type === "success" ? "banner-success" : "banner-danger"
+                          }`}
+                          style={{ marginTop: 8, marginBottom: 0 }}
+                        >
+                          {overrideFeedback.text}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               ))
             )}
