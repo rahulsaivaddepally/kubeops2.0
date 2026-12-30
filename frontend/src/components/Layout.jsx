@@ -231,7 +231,6 @@ export default function Layout({ children }) {
             >
               {monitorLabel}
             </button>
-            <span className="pill">AI: {sysInfo?.ai_provider || "—"}</span>
           </div>
 
           <div className="row-actions">
@@ -304,9 +303,7 @@ export default function Layout({ children }) {
 
             <button className="btn btn-primary" onClick={handleQuickDiagnose} disabled={running}>
               <Play size={14} />
-              {running
-                ? "Running..."
-                : `Run Diagnosis (${sysInfo?.allowed_namespaces?.[0] || "dev-team"})`}
+              {running ? "Running..." : "Run Diagnosis"}
             </button>
           </div>
         </header>
